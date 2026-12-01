@@ -179,6 +179,31 @@ enum MeetingTranscript {
 /// but aren't treated as facts: M10 found the model turning a typed line nobody said into a decision. What you typed
 /// is shown word for word by `Meeting.fullNotes` instead.
 enum MeetingPrompt {
+    /// Asks for a name for the meeting from the summary the notes open with (all of the notes if there isn't one).
+    static func title(notes: String) -> String {
+        var summary = notes
+        if let start = notes.range(of: "## Summary") {
+            let rest = notes[start.upperBound...]
+            summary = String(rest[..<(rest.range(of: "\n#")?.lowerBound ?? rest.endIndex)])
+        }
+        return """
+            Here is a summary of a call. Give the call a short name, three to seven words, like the title of a calendar \
+            event: say what it was about, and name the company or person it was with if the summary makes that clear. \
+            Reply with the name only: no quotes, no full stop.
+
+            Summary:
+            \(summary.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1500))
+            """
+    }
+
+    /// The first line of the model's answer, without Markdown, quotes or a full stop; empty if it isn't usable.
+    static func cleanTitle(_ raw: String) -> String {
+        var t = raw.components(separatedBy: .newlines).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? ""
+        t = t.trimmingCharacters(in: CharacterSet(charactersIn: "#*_\"'“”‘’`. ").union(.whitespaces))
+        if t.lowercased().hasPrefix("title:") { t = String(t.dropFirst(6)).trimmingCharacters(in: .whitespaces) }
+        return t.count > 70 || t.split(separator: " ").count < 2 ? "" : t
+    }
+
     /// `you` is the name on your own lines, or nil when everyone was in the room and nobody's voice is known.
     static func notes(you: String?, vocab: [String], typed: String, transcript: String) -> String {
         let intro = you.map {

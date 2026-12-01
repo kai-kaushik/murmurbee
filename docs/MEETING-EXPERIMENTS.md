@@ -724,3 +724,18 @@ real call.
   Settings, downloaded from Hugging Face at that commit with every file's SHA-256 pinned. Everyone else gets Qwen3.5 4B
   without being asked. One call; the trade (fewer mistakes, shorter notes) is M06c's and M09's.
 
+
+### M13: naming the meeting (18 Nov)
+
+- **Question:** can the notes model give a meeting a usable name ("TV Remote Control Project Kickoff" rather than
+  "Call on Zoom"), and does the extra pass cost much?
+- **Setup:** after the notes, a second greedy pass on the same loaded model reads only the notes' Summary section and
+  is asked for a three-to-seven-word name like a calendar event's, with no quotes or full stop. The notes prompt is
+  unchanged. Qwen3.5 4B, `MurmurBee --notes-test`, 4 AMI dev meetings (ES2011a, ES2011c, IS1008a, TS3004a). A
+  check while building rather than a pre-registered experiment: no prediction was written first.
+- **Results:** all 4 names were usable and specific to the meeting, 4 to 7 words; one included a participant's
+  name the transcript gave. The pass adds a few seconds against 130 to 180 s for the notes. Moving the model into a
+  function of its own, so it is released before MLX's cache is cleared, took memory left in use afterwards from
+  2.66 GB (0.1.12, TS3004a) to 0.43 GB (ES2011c); different meetings, so a direction, not a measurement.
+- **Conclusion:** shipped. The app only replaces the name a meeting started with ("Meeting", "Call", "Call on …"),
+  never one you typed, and a pencil on hover shows the name can be changed.

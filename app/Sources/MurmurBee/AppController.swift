@@ -341,31 +341,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Learning from edits: watch the field for a minute after pasting (twice a second), keeping the last version
-    /// that still contains the text around our paste, i.e. before the user sends or clears it. When it settles,
-    /// save the edited text, add corrected names to the dictionary, and say so on the bar, like Wispr.
+    /// Learning from edits (see EditLearner.watch): corrected names go into the dictionary as soon as they're
+    /// finished and the bar says so; the edited text is saved once the edit settles or the field is sent.
     private func watchEdits(_ field: AXUIElement, row: Int64, inserted: String, after: String) {
         Task { @MainActor in
-            var latest: String?
-            var lastChange = Date()
-            for _ in 0..<120 {
-                try? await Task.sleep(for: .milliseconds(500))  // often enough to catch a fix made just before Enter
-                guard let now = Inserter.value(field) else { break }
-                guard EditLearner.editedSpan(inserted: inserted, after: after, later: now) != nil else { break }
-                if now != (latest ?? after) { latest = now; lastChange = Date() }
-                if latest != nil && Date().timeIntervalSince(lastChange) > 6 { break }  // edits have settled
+            let result = await EditLearner.watch(field, inserted: inserted, after: after) { terms in
+                EditLearner.addToDictionary(terms)
+                let list = terms.map { "“\($0)”" }.joined(separator: ", ")
+                self.pill.flash("Added \(list) to dictionary", seconds: 2.5)
             }
-            guard let later = latest,
-                  let span = EditLearner.editedSpan(inserted: inserted, after: after, later: later),
-                  span != inserted else { return }
+            guard let (later, span) = result else { return }
             await store.setText(row, "field_later", Self.around(later, span))
             await store.setText(row, "edited_text", span)
-            let known = Set(Vocabulary.dictionary())
-            let terms = EditLearner.learnedTerms(inserted: inserted, edited: span, known: known)
-            guard !terms.isEmpty else { return }
-            EditLearner.addToDictionary(terms)
-            let list = terms.map { "“\($0)”" }.joined(separator: ", ")
-            pill.flash("Added \(list) to dictionary", seconds: 2.5)
         }
     }
 

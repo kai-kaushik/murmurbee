@@ -73,21 +73,30 @@ enum MeetingPipeline {
             .sorted { $0.0 < $1.0 }
     }
 
-    /// Loads the notes model, writes the notes and lets the model go again, so its memory is only in use for this.
-    /// One pass, greedy, thinking off, as in M05–M09. M06b's prompt writes more than M05's did, and its action items
-    /// and decisions come last, so 1,200 tokens cut them off on longer meetings (M10).
-    static func writeNotes(prompt: String, model: URL) async throws -> String {
-        let notes = try await generate(prompt: prompt, model: model)
+    /// Loads the notes model, writes the notes and a short name for the meeting, and lets the model go again, so its
+    /// memory is only in use for this. One pass, greedy, thinking off, as in M05–M09. M06b's prompt writes more than
+    /// M05's did, and its action items and decisions come last, so 1,200 tokens cut them off on longer meetings (M10).
+    /// The name is a second, short pass over the notes' summary, so the notes prompt measured in M05–M10 is unchanged.
+    static func writeNotes(prompt: String, model: URL) async throws -> (notes: String, title: String) {
+        let out = try await notesAndTitle(prompt: prompt, model: model)
         Memory.clearCache()  // here, once the model has been released, or its weights would stay behind in MLX's cache
-        return notes
+        return out
     }
 
-    private static func generate(prompt: String, model: URL) async throws -> String {
+    /// Its own function so the model is released when it returns, before the cache is cleared.
+    private static func notesAndTitle(prompt: String, model: URL) async throws -> (notes: String, title: String) {
         let container = try await PersonalTrainer.loadContainer(model)
+        let notes = try await generate(prompt: prompt, container: container, maxTokens: 2400)
+        let title = (try? await generate(prompt: MeetingPrompt.title(notes: notes), container: container, maxTokens: 30))
+            .map(MeetingPrompt.cleanTitle) ?? ""
+        return (notes, title)
+    }
+
+    private static func generate(prompt: String, container: ModelContainer, maxTokens: Int) async throws -> String {
         let input = try await container.prepare(input: UserInput(chat: [.user(prompt)],
                                                                  additionalContext: ["enable_thinking": false]))
         var out = ""
-        for await event in try await container.generate(input: input, parameters: GenerateParameters(maxTokens: 2400, temperature: 0)) {
+        for await event in try await container.generate(input: input, parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0)) {
             if let chunk = event.chunk { out += chunk }
             if Cleaner.isLooping(out) { break }
         }

@@ -294,12 +294,22 @@ final class MeetingController {
             let prompt = MeetingPrompt.notes(you: m.you.isEmpty ? nil : m.you,
                                              vocab: m.vocab.isEmpty ? [] : m.vocab.components(separatedBy: "; "),
                                              typed: m.typed, transcript: m.transcript)
-            let notes = try await MeetingPipeline.writeNotes(prompt: prompt, model: model)
-            await updated(id) { $0.notes = notes; $0.status = .ready; $0.problem = "" }
+            let (notes, title) = try await MeetingPipeline.writeNotes(prompt: prompt, model: model)
+            await updated(id) { m in
+                m.notes = notes; m.status = .ready; m.problem = ""
+                // Only replaces the name it was given when recording started, never one you typed.
+                if !title.isEmpty, Self.isDefaultTitle(m.title) { m.title = title }
+            }
             flash("Your meeting notes are ready")
         } catch {
             await updated(id) { $0.status = .failed; $0.problem = error.localizedDescription }
         }
+    }
+
+    /// The names a meeting starts with, before the notes name it or you do.
+    static func isDefaultTitle(_ title: String) -> Bool {
+        let t = title.trimmingCharacters(in: .whitespaces)
+        return t.isEmpty || t == "Meeting" || t == "Call" || t.hasPrefix("Call on ")
     }
 
     private func makeTranscript(_ id: Int64) async throws {

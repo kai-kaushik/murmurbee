@@ -110,6 +110,8 @@ private struct MeetingDetail: View {
     @State private var title = ""
     @State private var typed = ""
     @State private var confirming = false
+    @State private var hoveringTitle = false
+    @FocusState private var editingTitle: Bool
     /// The speaker being renamed, and the name being typed.
     @State private var renaming: String?
     @State private var newName = ""
@@ -123,18 +125,14 @@ private struct MeetingDetail: View {
             if recording {
                 recordingView
             } else {
-                if !meeting.transcript.isEmpty || !meeting.notes.isEmpty {
-                    Picker("", selection: $tab) {
-                        ForEach(Tab.allCases, id: \.self) { Text($0.rawValue) }
-                    }
-                    .labelsHidden().pickerStyle(.segmented).fixedSize()
-                }
+                toolbar
                 content
             }
         }
         .padding(.horizontal, 28).padding(.bottom, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear { title = meeting.title; typed = meeting.typed }
+        .onChange(of: meeting.title) { _, new in if !editingTitle { title = new } }
         .confirmationDialog("Delete this meeting?", isPresented: $confirming) {
             Button("Delete Meeting", role: .destructive) { meetings.delete(meeting.id) }
         } message: {
@@ -153,40 +151,60 @@ private struct MeetingDetail: View {
     }
 
     private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 14) {
-            VStack(alignment: .leading, spacing: 3) {
-                TextField("Meeting", text: $title)
+        VStack(alignment: .leading, spacing: 3) {
+            // The name looks like a heading, so a pencil shows on hover to say it can be changed.
+            // It has the whole width and wraps, so a long name isn't cut off.
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                TextField("Meeting", text: $title, axis: .vertical)
                     .textFieldStyle(.plain).font(Brand.sora(18)).foregroundStyle(Brand.linen)
-                    .onChange(of: title) { _, text in meetings.setTitle(text, id: meeting.id) }
-                Text(subtitle).font(.system(size: 12.5)).foregroundStyle(Brand.sand)
+                    .lineLimit(1...3)
+                    .focused($editingTitle)
+                    .onChange(of: title) { _, text in meetings.setTitle(text.replacingOccurrences(of: "\n", with: " "), id: meeting.id) }
+                    .onSubmit { editingTitle = false }
+                Button { editingTitle = true } label: { Image(systemName: "pencil").font(.system(size: 13)) }
+                    .buttonStyle(.plain).foregroundStyle(Brand.sand).help("Rename meeting")
+                    .opacity(hoveringTitle && !editingTitle ? 1 : 0)
+            }
+            .onHover { hoveringTitle = $0 }
+            Text(subtitle).font(.system(size: 12.5)).foregroundStyle(Brand.sand)
+        }
+    }
+
+    /// Notes/Transcript on the left; on the right, only the actions for the tab that's showing, as icons.
+    private var toolbar: some View {
+        HStack(spacing: 16) {
+            if !meeting.transcript.isEmpty || !meeting.notes.isEmpty {
+                Picker("", selection: $tab) {
+                    ForEach(Tab.allCases, id: \.self) { Text($0.rawValue) }
+                }
+                .labelsHidden().pickerStyle(.segmented).fixedSize()
             }
             Spacer(minLength: 8)
-            if !recording {
-                // Only what fits the tab that's showing. Copy takes all of it, so a long transcript needn't be selected by hand.
-                if tab == .transcript {
-                    if !meeting.transcript.isEmpty { copyButton("Copy transcript", meeting.transcript, "Transcript copied") }
-                } else {
-                    if !meeting.notes.isEmpty { copyButton("Copy notes", meeting.fullNotes, "Notes copied") }
-                    if !meeting.transcript.isEmpty, !busy {
-                        Button("Rewrite notes") { meetings.retry(meeting.id) }.buttonStyle(.plain).foregroundStyle(Brand.sand)
-                    }
-                }
-                if !busy {
-                    Button { confirming = true } label: { Image(systemName: "trash") }
-                        .buttonStyle(.plain).foregroundStyle(Brand.sand).help("Delete meeting")
+            // Copy takes all of it, so a long transcript needn't be selected by hand.
+            if tab == .transcript {
+                if !meeting.transcript.isEmpty { copyButton("Copy transcript", meeting.transcript, "Transcript copied") }
+            } else {
+                if !meeting.notes.isEmpty { copyButton("Copy notes", meeting.fullNotes, "Notes copied") }
+                if !meeting.transcript.isEmpty, !busy {
+                    Button { meetings.retry(meeting.id) } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(.plain).foregroundStyle(Brand.sand).help("Rewrite notes")
                 }
             }
+            if !busy {
+                Button { confirming = true } label: { Image(systemName: "trash") }
+                    .buttonStyle(.plain).foregroundStyle(Brand.sand).help("Delete meeting")
+            }
         }
-        .font(.system(size: 13))
+        .font(.system(size: 14))
     }
 
     private func copyButton(_ label: String, _ text: String, _ done: String) -> some View {
-        Button(label) {
+        Button {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
             flash(done)
-        }
-        .buttonStyle(.plain).foregroundStyle(Brand.sand)
+        } label: { Image(systemName: "doc.on.doc") }
+        .buttonStyle(.plain).foregroundStyle(Brand.sand).help(label)
     }
 
     private var subtitle: String {
@@ -329,6 +347,11 @@ final class MeetingBar {
 
     weak var controller: MeetingController?
     private var panel: NSPanel?
+    private var settle: DispatchWorkItem?
+    private var snapping = false
+
+    /// How close to a screen edge a drop has to be to snap to it, and the gap left once it has.
+    private static let snapDistance: CGFloat = 60, margin: CGFloat = 10
 
     func update() {
         guard let controller else { return }
@@ -336,9 +359,14 @@ final class MeetingBar {
         let panel = panel ?? make(controller)
         self.panel = panel
         let size = panel.contentView?.fittingSize ?? NSSize(width: 300, height: 60)
-        let top = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
-        panel.setContentSize(size)
-        panel.setFrameTopLeftPoint(top)
+        if size != panel.frame.size {
+            // Grows away from the edge it sits against, so the wider offer card never runs off the right of the screen.
+            var f = panel.frame
+            if let screen = panel.screen ?? NSScreen.main, f.midX > screen.visibleFrame.midX { f.origin.x = f.maxX - size.width }
+            f.origin.y = f.maxY - size.height
+            f.size = size
+            panel.setFrame(keptOnScreen(f, panel), display: true)
+        }
         panel.orderFrontRegardless()
     }
 
@@ -353,12 +381,55 @@ final class MeetingBar {
         p.hidesOnDeactivate = false
         p.becomesKeyOnlyIfNeeded = true
         p.contentView = NSHostingView(rootView: MeetingBarView(meetings: controller))
-        if !p.setFrameUsingName("MeetingBar"), let screen = NSScreen.main {
+        p.setContentSize(p.contentView?.fittingSize ?? p.frame.size)
+        // First time: against the right edge, halfway down, out of the way of the call's own controls.
+        if !p.setFrameUsingName("MeetingBar2"), let screen = NSScreen.main {
             let f = screen.visibleFrame
-            p.setFrameTopLeftPoint(NSPoint(x: f.maxX - 340, y: f.maxY - 14))
+            p.setFrameOrigin(NSPoint(x: f.maxX - p.frame.width - Self.margin, y: f.midY - p.frame.height / 2))
         }
-        p.setFrameAutosaveName("MeetingBar")
+        p.setFrame(keptOnScreen(p.frame, p), display: false)
+        p.setFrameAutosaveName("MeetingBar2")
+        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: p, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.moved() }
+        }
         return p
+    }
+
+    /// Dragging moves it freely; once it has been still for a moment near an edge, it snaps flush to that edge.
+    private func moved() {
+        guard !snapping else { return }
+        settle?.cancel()
+        let work = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.snap() } }
+        settle = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+
+    private func snap() {
+        guard let panel, NSEvent.pressedMouseButtons & 1 == 0 else { moved(); return }  // still being dragged
+        guard let screen = panel.screen ?? NSScreen.main else { return }
+        let v = screen.visibleFrame, m = Self.margin, d = Self.snapDistance
+        var f = panel.frame
+        if f.minX - v.minX < d { f.origin.x = v.minX + m } else if v.maxX - f.maxX < d { f.origin.x = v.maxX - f.width - m }
+        if f.minY - v.minY < d { f.origin.y = v.minY + m } else if v.maxY - f.maxY < d { f.origin.y = v.maxY - f.height - m }
+        f = keptOnScreen(f, panel)
+        guard f != panel.frame else { return }
+        snapping = true
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            panel.animator().setFrame(f, display: true)
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated { self?.snapping = false }
+        }
+    }
+
+    /// Never partly off screen, for example after a display is unplugged.
+    private func keptOnScreen(_ frame: NSRect, _ panel: NSWindow) -> NSRect {
+        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(frame) }) ?? NSScreen.main else { return frame }
+        let v = screen.visibleFrame
+        var f = frame
+        f.origin.x = min(max(f.minX, v.minX), v.maxX - f.width)
+        f.origin.y = min(max(f.minY, v.minY), v.maxY - f.height)
+        return f
     }
 }
 
@@ -397,6 +468,7 @@ struct MeetingBarView: View {
 
     private var recording: some View {
         HStack(spacing: 10) {
+            grip
             Circle().fill(Brand.honeyFill).frame(width: 8, height: 8)
             Button { meetings.openMeetings() } label: {
                 Text(clock).font(.system(size: 13, weight: .medium).monospacedDigit()).foregroundStyle(text)
@@ -405,8 +477,18 @@ struct MeetingBarView: View {
             Button("Stop") { meetings.stop() }.buttonStyle(.plain).font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Brand.honeyFill)
         }
-        .padding(.horizontal, 14).padding(.vertical, 9)
+        .padding(.leading, 8).padding(.trailing, 14).padding(.vertical, 9)
         .fixedSize()
+    }
+
+    /// Something to hold: the time and Stop are buttons, so without this there's little left to drag by.
+    private var grip: some View {
+        Image(systemName: "line.3.horizontal")
+            .rotationEffect(.degrees(90))
+            .font(.system(size: 11, weight: .semibold)).foregroundStyle(quiet.opacity(0.7))
+            .frame(width: 14, height: 18).contentShape(Rectangle())
+            .onHover { inside in if inside { NSCursor.openHand.push() } else { NSCursor.pop() } }
+            .help("Drag to move")
     }
 
     private var clock: String {

@@ -213,10 +213,11 @@ if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--meeting-test
             let typed = a.count > 4 ? (try String(contentsOfFile: a[4], encoding: .utf8)) : ""
             try r.text.write(toFile: a[2] + "/app-transcript.txt", atomically: true, encoding: .utf8)
             t = Date()
-            let notes = try await MeetingPipeline.writeNotes(prompt: MeetingPrompt.notes(you: r.you, vocab: r.vocab, typed: typed, transcript: r.text),
+            let (notes, title) = try await MeetingPipeline.writeNotes(prompt: MeetingPrompt.notes(you: r.you, vocab: r.vocab, typed: typed, transcript: r.text),
                                                              model: URL(fileURLWithPath: a[3]))
             try notes.write(toFile: a[2] + "/app-notes.md", atomically: true, encoding: .utf8)
             print(String(format: "notes %.1fs, %d words", Date().timeIntervalSince(t), notes.split(whereSeparator: \.isWhitespace).count))
+            print("title: \(title)")
             exit(0)
         } catch { print("failed: \(error)"); exit(1) }
     }
@@ -276,11 +277,12 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--notes-test" 
             let you = a.count > 6 ? a[6] : nil
             let vocab = a.count > 7 ? a[7].components(separatedBy: "; ") : []
             let prompt = MeetingPrompt.notes(you: you, vocab: vocab, typed: typed, transcript: try String(contentsOfFile: a[2], encoding: .utf8))
-            let notes = try await MeetingPipeline.writeNotes(prompt: prompt, model: URL(fileURLWithPath: a[3]))
+            let (notes, title) = try await MeetingPipeline.writeNotes(prompt: prompt, model: URL(fileURLWithPath: a[3]))
             try notes.write(toFile: a[4], atomically: true, encoding: .utf8)
             print(String(format: "notes %.1fs, %d words, memory left in use %.2f GB", Date().timeIntervalSince(t),
                          notes.split(whereSeparator: \.isWhitespace).count,
                          Double(Memory.activeMemory + Memory.cacheMemory) / 1e9))
+            print("title: \(title)")
             exit(0)
         } catch { print("failed: \(error)"); exit(1) }
     }
@@ -304,6 +306,32 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--learn-check"
     print("span found:", span != nil)
     print("learned:", EditLearner.learnedTerms(inserted: ins, edited: span ?? "", known: []))
     exit(0)
+}
+
+// Replays scripted edits through the edit learner and prints when each word is learned (nothing saved):
+//   MurmurBee --watch-check <script.tsv>   lines: <seconds>\t<caret or ->\t<field text>; the first line is the paste
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--watch-check" {
+    let lines = ((try? String(contentsOfFile: CommandLine.arguments[2], encoding: .utf8)) ?? "")
+        .split(separator: "\n").map { $0.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false).map(String.init) }
+    let steps = lines.compactMap { l -> (Double, Int?, String)? in
+        guard l.count == 3, let t = Double(l[0]) else { return nil }
+        return (t, Int(l[1]), l[2])
+    }
+    Task { @MainActor in
+        guard let first = steps.first else { print("empty script"); exit(1) }
+        let t0 = Date()
+        let read = { @MainActor () -> (text: String?, caret: Int?) in
+            let t = Date().timeIntervalSince(t0)
+            let s = steps.last { $0.0 <= t } ?? first
+            return (s.2, s.1)
+        }
+        let r = await EditLearner.watch(read: read, inserted: first.2, after: first.2) { terms in
+            print(String(format: "%.2fs learned %@", Date().timeIntervalSince(t0), terms.description))
+        }
+        print(String(format: "%.2fs done, edited: %@", Date().timeIntervalSince(t0), r?.span ?? "(unchanged)"))
+        exit(0)
+    }
+    RunLoop.main.run()
 }
 
 // Renders the windows to PNGs for review:  MurmurBee --snapshot <dir>

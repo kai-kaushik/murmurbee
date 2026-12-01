@@ -50,6 +50,14 @@ final class Updates: NSObject, SPUUpdaterDelegate {
 @MainActor
 enum ReleaseNotes {
     static let byVersion: [String: [String]] = [
+        "0.1.13": [
+            "Meetings name themselves from what was discussed, once the notes are written. A name you've typed is never changed.",
+            "Hover over a meeting's name to see the pencil, then click to rename it.",
+            "Move the recording bar anywhere by its grip. Let go near the edge of the screen and it snaps there, and it stays where you put it.",
+            "Writing notes leaves less memory in use afterwards.",
+            "A meeting's full name now shows above its tabs. Copy, rewrite and delete are icons on the tab row.",
+            "Fix a name after dictating and it's added to your dictionary as soon as you click away or send, or after 4 seconds, instead of always waiting.",
+        ],
         "0.1.12": [
             "Copy a meeting's whole transcript in one click from the Transcript tab.",
             "Click a speaker's name in the transcript to rename them. The notes pick up the new name too.",
