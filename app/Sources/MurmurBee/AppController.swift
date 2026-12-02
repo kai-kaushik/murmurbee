@@ -249,6 +249,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try s.start(device: AudioDevices.resolve(settings.microphone))
             session = s
             PersonalTrainer.setPaused(true)  // personal training waits while you dictate
+            Dictation.active.set(true)       // and so do meeting notes being written
             pill.model.hint = nil
             pill.show(.listening)
             Sounds.play(.start)
@@ -266,7 +267,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pill.show(.finishing)
         Sounds.play(.stop)
         Task {
-            defer { PersonalTrainer.setPaused(false) }
+            defer { PersonalTrainer.setPaused(false); Dictation.active.set(false) }
             let r = await s.finish()
             guard !r.cleaned.isEmpty else { pill.flash("No speech heard"); return }
             pill.show(.idle)
@@ -293,6 +294,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         session?.cancel()
         session = nil
         PersonalTrainer.setPaused(false)
+        Dictation.active.set(false)
         keyState = .idle
         pill.show(.idle)
         tour.keyHeld = false

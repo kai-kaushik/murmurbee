@@ -18,6 +18,7 @@ final class MeetingRecorder: @unchecked Sendable {
         private let start: Double
         private var frames: Int64 = 0
         private var lastSound: Date?
+        private var lastWrite: Date?
 
         init(_ url: URL, start: Double) throws {
             self.start = start
@@ -31,6 +32,7 @@ final class MeetingRecorder: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             guard let file, buffer.frameLength > 0 else { return }
+            lastWrite = Date()
             if converter?.inputFormat != buffer.format {
                 converter = AVAudioConverter(from: buffer.format, to: format)
                 converter?.downmix = true
@@ -72,6 +74,8 @@ final class MeetingRecorder: @unchecked Sendable {
         }
 
         var heard: Date? { lock.lock(); defer { lock.unlock() }; return lastSound }
+        /// When audio last arrived at all, silent or not: a channel that stops arriving has lost its device.
+        var written: Date? { lock.lock(); defer { lock.unlock() }; return lastWrite }
 
         /// Closing the file finalises its WAV header.
         func close() { lock.lock(); file = nil; lock.unlock() }
@@ -86,6 +90,12 @@ final class MeetingRecorder: @unchecked Sendable {
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
     private var output = AudioObjectID(kAudioObjectUnknown)
+    private var tapRate = 0.0, tapChannels: UInt32 = 0
+    private var micChecked = Date(), callChecked = Date()
+    private var pinMic = true
+    private var micRestartTimes: [Date] = []
+    /// How often each channel had to be started again during this recording (for the meeting log).
+    private(set) var micRestarts = 0, callRestarts = 0
 
     /// When the call audio last had sound in it; nil until it first does. macOS gives silence, not an error,
     /// when System Audio Recording isn't allowed, so this is also how a missing permission shows up.
@@ -100,27 +110,50 @@ final class MeetingRecorder: @unchecked Sendable {
         call = try Track(dir.appendingPathComponent("call.wav"), start: t0)
         mic = try Track(dir.appendingPathComponent("mic.wav"), start: t0)
         micDevice = device
+        micChecked = Date(); callChecked = Date()
+        pinMic = true; micRestartTimes = []; micRestarts = 0; callRestarts = 0
         try startMic()
         do { try startCall() } catch { NSLog("MurmurBee: call audio unavailable: \(error)") }  // the mic alone still gives notes
     }
 
+    /// One engine for the whole recording. A new engine per restart starts on the system's default route and has to
+    /// be moved to the wanted device again, and moving it is itself a configuration change, which stops the engine
+    /// and asks for another restart: on 2 Dec that went round 891 times in a 4.5-minute recording and the mic file
+    /// stayed empty.
     private func startMic() throws {
         let engine = AVAudioEngine()
-        let input = engine.inputNode
-        if var id = micDevice ?? AudioDevices.systemDefaultInput(), let unit = input.audioUnit {
-            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                 &id, UInt32(MemoryLayout<AudioDeviceID>.size))
-        }
-        let track = mic
-        input.installTap(onBus: 0, bufferSize: 4096, format: input.outputFormat(forBus: 0)) { buffer, time in
-            track?.write(buffer, hostTime: time.isHostTimeValid ? time.hostTime : 0)
-        }
-        engine.prepare()
-        try engine.start()
         self.engine = engine
         // Plugging in a headset or changing the default input stops the engine; pick the mic up again.
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
                                                           queue: .main) { [weak self] _ in self?.restartMic() }
+        try runMic(engine)
+    }
+
+    /// Starts, or starts again, the engine it is given. The device is only set when the engine isn't on it already,
+    /// and never for the system default, which the engine follows by itself.
+    private func runMic(_ engine: AVAudioEngine) throws {
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        engine.stop()
+        if pinMic, var want = micDevice, want != AudioDevices.systemDefaultInput(), let unit = input.audioUnit {
+            var current = AudioDeviceID(0)
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &current, &size)
+            if current != want {
+                AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                     &want, UInt32(MemoryLayout<AudioDeviceID>.size))
+            }
+        }
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {  // no usable input right now; a tap would raise
+            throw NSError(domain: "MeetingRecorder", code: -2, userInfo: [NSLocalizedDescriptionKey: "no microphone format"])
+        }
+        let track = mic
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, time in
+            track?.write(buffer, hostTime: time.isHostTimeValid ? time.hostTime : 0)
+        }
+        engine.prepare()
+        try engine.start()
     }
 
     private func stopMic() {
@@ -131,10 +164,24 @@ final class MeetingRecorder: @unchecked Sendable {
         engine = nil
     }
 
+    /// After a device change, or when `followOutput` sees no audio arriving. Never more than 5 times in 10 s: if a
+    /// chosen device keeps upsetting the engine it is given up for the system default, which is better than no mic.
     private func restartMic() {
         guard mic != nil else { return }
-        stopMic()
-        do { try startMic() } catch { NSLog("MurmurBee: microphone lost: \(error)") }
+        let now = Date()
+        micChecked = now
+        micRestartTimes = micRestartTimes.filter { now.timeIntervalSince($0) < 10 } + [now]
+        if micRestartTimes.count > 5 {
+            guard pinMic, micDevice != nil else { return }  // `followOutput` tries again in a few seconds
+            NSLog("MurmurBee: the chosen microphone keeps restarting; using the default input")
+            pinMic = false
+            micRestartTimes = []
+            stopMic()
+        }
+        micRestarts += 1
+        do {
+            if let engine { try runMic(engine) } else { try startMic() }
+        } catch { NSLog("MurmurBee: microphone lost: \(error)") }
     }
 
     private static func check(_ status: OSStatus, _ what: String) throws {
@@ -167,6 +214,8 @@ final class MeetingRecorder: @unchecked Sendable {
 
         var asbd = try Self.property(tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription())
         guard let format = AVAudioFormat(streamDescription: &asbd) else { throw NSError(domain: "MeetingRecorder", code: -1) }
+        tapRate = asbd.mSampleRate
+        tapChannels = asbd.mChannelsPerFrame
 
         output = try Self.defaultOutput()
         let outputUID = try Self.property(output, kAudioDevicePropertyDeviceUID, "" as CFString) as String
@@ -204,9 +253,23 @@ final class MeetingRecorder: @unchecked Sendable {
         tapID = AudioObjectID(kAudioObjectUnknown)
     }
 
-    /// The tap follows one output device, so a change (headphones, a monitor unplugged) needs a new one.
+    /// Once a second while recording. The tap follows one output device, so a change (headphones, a monitor
+    /// unplugged) needs a new one, and so does the same device changing its format (a Bluetooth headset going in or
+    /// out of call mode), or the tap's audio would be read at the wrong rate. A channel whose audio has stopped
+    /// arriving for 3 s is started again too: without that, one failed restart left the rest of the call without it.
     func followOutput() {
-        guard call != nil, let now = try? Self.defaultOutput(), now != output else { return }
+        let now = Date()
+        if let mic, now.timeIntervalSince(max(mic.written ?? .distantPast, micChecked)) > 3 { restartMic() }
+        guard let call else { return }
+        var restart = (try? Self.defaultOutput()).map { $0 != output } ?? false
+        if !restart, tapID != kAudioObjectUnknown,
+           let asbd = try? Self.property(tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription()) {
+            restart = asbd.mSampleRate != tapRate || asbd.mChannelsPerFrame != tapChannels
+        }
+        if !restart, now.timeIntervalSince(max(call.written ?? .distantPast, callChecked)) > 3 { restart = true }
+        guard restart else { return }
+        callChecked = now
+        callRestarts += 1
         stopCall()
         do { try startCall() } catch { NSLog("MurmurBee: call audio lost: \(error)") }
     }
@@ -228,9 +291,139 @@ enum CallDetector {
         let name: String
     }
 
-    /// Mic users that aren't calls: Apple's own services, and dictation apps (a long dictation isn't a meeting).
+    /// Mic users that aren't calls: Apple's own services, dictation apps (a long dictation isn't a meeting) and other
+    /// note-takers (Granola listening is Granola taking notes, not a call in Granola). Matched as prefixes, because
+    /// the process holding the mic is often a helper ("com.granola.app.helper").
     private static let appleCalls = ["com.apple.FaceTime", "com.apple.avconferenced", "com.apple.WebKit", "com.apple.Safari"]
-    private static let dictationApps = ["com.electron.wispr-flow", "com.superduper.superwhisper", "com.goodsnooze.MacWhisper"]
+    private static let notCalls = ["com.electron.wispr-flow", "com.superduper.superwhisper", "com.goodsnooze.MacWhisper",
+                                   "com.granola.app"]
+
+    // MARK: Is it a call?
+
+    /// Apps whose use of the mic is a call. Matched as bundle-id prefixes.
+    private static let callApps = [
+        "us.zoom.xos", "com.microsoft.teams", "com.tinyspeck.slackmacgap", "com.apple.FaceTime", "com.apple.avconferenced",
+        "com.cisco.webexmeetingsapp", "Cisco-Systems.Spark", "com.webex.meetingmanager", "com.hnc.Discord",
+        "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "org.whispersystems.signal-desktop", "com.skype.skype",
+        "com.logmein.GoToMeeting", "com.logmein.goto", "com.ringcentral.glip", "com.bluejeansnet.Blue", "app.tuple.app",
+        "co.around.Around", "com.pop.pop.app",
+    ]
+
+    /// Browsers: (prefix of the process holding the mic, prefix of the app whose windows to read).
+    private static let browsers = [
+        ("com.google.Chrome", "com.google.Chrome"), ("com.apple.WebKit", "com.apple.Safari"),
+        ("com.apple.Safari", "com.apple.Safari"), ("company.thebrowser.", "company.thebrowser."),
+        ("com.microsoft.edgemac", "com.microsoft.edgemac"), ("com.brave.Browser", "com.brave.Browser"),
+        ("org.mozilla.firefox", "org.mozilla.firefox"), ("com.vivaldi.Vivaldi", "com.vivaldi.Vivaldi"),
+        ("com.operasoftware.Opera", "com.operasoftware.Opera"), ("ai.perplexity.comet", "ai.perplexity.comet"),
+        ("com.openai.atlas", "com.openai.atlas"), ("app.zen-browser.zen", "app.zen-browser.zen"),
+        ("org.chromium.Chromium", "org.chromium.Chromium"),
+    ]
+
+    /// The mic user as a call to offer notes on, or nil when it isn't one. A calling app always is. A browser only
+    /// when one of its tabs is a meeting, because a browser's mic is as often an AI voice chat or a voice recorder;
+    /// the call is then named after the service ("Google Meet"). Anything else using the mic isn't a call.
+    /// Reading tab titles needs Accessibility; without it a browser is offered as before.
+    static func asCall(_ app: App) -> App? {
+        if let family = browsers.first(where: { app.bundle.hasPrefix($0.0) })?.1 {
+            guard AXIsProcessTrusted() else { return app }
+            guard let service = pages.service(in: family) else { return nil }
+            return App(bundle: app.bundle, name: service)
+        }
+        return callApps.contains(where: app.bundle.hasPrefix) ? app : nil
+    }
+
+    /// The meeting service a window or tab title belongs to, if any.
+    static func meetingService(title: String) -> String? {
+        let t = title.lowercased()
+        if t.hasPrefix("meet -") || t.hasPrefix("meet –") || t.hasPrefix("meet —") || t.hasPrefix("google meet") { return "Google Meet" }
+        if t.contains("microsoft teams") { return "Microsoft Teams" }
+        if t.contains("zoom"), t.contains("meeting") || t.contains("webinar") || t.hasPrefix("zoom") { return "Zoom" }
+        if t.contains("webex") { return "Webex" }
+        if t.contains("whereby") { return "Whereby" }
+        if t.contains("jitsi meet") { return "Jitsi" }
+        if t.contains("huddle"), t.contains("slack") { return "Slack" }
+        if t.contains("gotomeeting") || t.contains("goto meeting") { return "GoTo" }
+        if t.contains("bluejeans") { return "BlueJeans" }
+        if t.contains("ringcentral") { return "RingCentral" }
+        return nil
+    }
+
+    /// Window titles (each window's front tab) and tab titles of the running apps whose bundle id starts with
+    /// `family`, through Accessibility. A tab is a radio button in the tab strip (Chrome, Safari, Edge, Brave); page
+    /// content is never read.
+    static func titles(in family: String) -> (windows: [String], tabs: [String]) {
+        var windows: [String] = [], tabs: [String] = []
+        func attr<T>(_ e: AXUIElement, _ name: String) -> T? {
+            var v: CFTypeRef?
+            return AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success ? v as? T : nil
+        }
+        func walk(_ e: AXUIElement, _ depth: Int, _ budget: inout Int) {
+            guard depth <= 8, budget > 0 else { return }
+            budget -= 1
+            let role: String = attr(e, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" { return }
+            if role == "AXRadioButton" || role == "AXTab" || (attr(e, kAXSubroleAttribute) as String?) == "AXTabButton" {
+                if let t: String = attr(e, kAXTitleAttribute) ?? attr(e, kAXDescriptionAttribute), !t.isEmpty { tabs.append(t) }
+                return
+            }
+            for child in (attr(e, kAXChildrenAttribute) as [AXUIElement]?) ?? [] { walk(child, depth + 1, &budget) }
+        }
+        for app in NSWorkspace.shared.runningApplications
+        where (app.bundleIdentifier ?? "").hasPrefix(family) && !(app.bundleIdentifier ?? "").lowercased().contains("helper") {
+            let ax = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(ax, 0.5)
+            for window in (attr(ax, kAXWindowsAttribute) as [AXUIElement]?) ?? [] {
+                if let t: String = attr(window, kAXTitleAttribute), !t.isEmpty { windows.append(t) }
+                var budget = 600
+                walk(window, 0, &budget)
+            }
+        }
+        return (windows, tabs)
+    }
+
+    /// Chrome and its relatives say in a tab's accessible name when the tab is using the mic or camera
+    /// ("… - Microphone recording", "… - Camera and microphone recording").
+    static func isRecording(tab title: String) -> Bool {
+        title.range(of: #" - [A-Za-z ]*recording\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// The meeting a browser is in, if any. When the browser marks which tabs are using the mic, only those count:
+    /// a Meet tab left open in the background doesn't make an AI voice chat in another tab a call. Otherwise it
+    /// goes by the tab in front of each window.
+    static func meeting(in family: String) -> String? {
+        let (windows, tabs) = titles(in: family)
+        let recording = tabs.filter(isRecording(tab:))
+        return (recording.isEmpty ? windows : recording).lazy.compactMap(meetingService).first
+    }
+
+    /// The last look at each browser's tabs, refreshed off the main thread: walking a browser's windows can take a
+    /// moment, and this is asked once a second while a browser holds the mic.
+    private final class Pages: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: [String: (service: String?, at: Date)] = [:]
+        private var looking: Set<String> = []
+
+        func service(in family: String) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            let last = seen[family]
+            if last.map({ Date().timeIntervalSince($0.at) > 3 }) ?? true, !looking.contains(family) {
+                looking.insert(family)
+                DispatchQueue.global(qos: .utility).async {
+                    let service = CallDetector.meeting(in: family)
+                    self.lock.lock()
+                    self.seen[family] = (service, Date())
+                    self.looking.remove(family)
+                    self.lock.unlock()
+                }
+            }
+            // A look older than 10 s says nothing about now (the mic was let go and taken again since).
+            guard let last, Date().timeIntervalSince(last.at) < 10 else { return nil }
+            return last.service
+        }
+    }
+    private static let pages = Pages()
 
     static func appsUsingMicrophone() -> [App] {
         let system = AudioObjectID(kAudioObjectSystemObject)
@@ -250,7 +443,7 @@ enum CallDetector {
             var value: Unmanaged<CFString>?
             let bundle = read(id, kAudioProcessPropertyBundleID, &value) ? (value?.takeRetainedValue() as String? ?? "") : ""
             if bundle.hasPrefix("com.apple."), !appleCalls.contains(where: bundle.hasPrefix) { return nil }
-            if dictationApps.contains(bundle) { return nil }
+            if notCalls.contains(where: bundle.hasPrefix) { return nil }
             return App(bundle: bundle, name: name(pid: pid, bundle: bundle))
         }
     }
@@ -262,23 +455,32 @@ enum CallDetector {
         return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr
     }
 
-    /// Browsers capture through a helper process, so its name loses " Helper (Renderer)" and the like.
+    /// The app you'd recognise, not the process holding the mic. Browsers and Electron apps capture through a helper
+    /// that lives inside the app ("Google Chrome.app/…/Google Chrome Helper (Aperitif).app"), so the name comes from
+    /// the outermost .app on the process's path, and failing that from the app its bundle id belongs to.
     private static func name(pid: pid_t, bundle: String) -> String {
         if bundle.hasPrefix("com.apple.WebKit") { return "Safari" }
         if bundle == "com.apple.avconferenced" { return "FaceTime" }
         if bundle == "us.zoom.xos" { return "Zoom" }
-        let full = NSRunningApplication(processIdentifier: pid)?.localizedName ?? ""
-        if !full.isEmpty { return full.components(separatedBy: " Helper")[0] }
-        // A helper process often isn't a running app of its own: name it after the app its bundle id belongs to
-        // ("com.google.Chrome.helper" is Google Chrome).
+        var buffer = [CChar](repeating: 0, count: 4096)
+        if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0, let name = appName(path: String(cString: buffer)) { return name }
+        if let url = NSRunningApplication(processIdentifier: pid)?.bundleURL, let name = appName(path: url.path) { return name }
         var id = bundle
         while !id.isEmpty {
-            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-                return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id), let name = appName(path: url.path) {
+                return name
             }
             guard let dot = id.lastIndex(of: ".") else { break }
             id = String(id[..<dot])
         }
         return ""
+    }
+
+    /// "Google Chrome" for any path inside Google Chrome.app, however deep. nil when the path isn't inside an app.
+    static func appName(path: String) -> String? {
+        let parts = path.components(separatedBy: "/")
+        guard let i = parts.firstIndex(where: { $0.hasSuffix(".app") }) else { return nil }
+        let name = String(parts[i].dropLast(4)).components(separatedBy: " Helper")[0]
+        return name.isEmpty ? nil : name
     }
 }

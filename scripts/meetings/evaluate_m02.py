@@ -9,7 +9,7 @@ Bleed, counted against AMI's speaker turns by each word's midpoint:
   others echo   others-channel words said only while you were talking (your voice leaking into the call audio)
 M01 is re-pooled with each meeting weighted by its number of calls, so both columns cover the same audio.
 
-usage: evaluate_m02.py [--filter none|oracle|level:<dB>] [--dev] [--no-m01] ENGINE [ENGINE...]
+usage: evaluate_m02.py [--filter none|oracle|level:<dB>|gated:<dB>|gatedseg:<dB>|gatedany:<dB>][+match] [--dev] [--no-m01] ENGINE [ENGINE...]
   --filter  bleed filter applied to both channels' words before scoring (bleed.py, M04)
   --dev     the 12 AMI dev meetings (bench/meetings/m02_dev), for choosing a filter threshold
 """
@@ -72,14 +72,30 @@ def der_pooled(metrics):
             "fa": tot["false alarm"] / tot["total"], "confusion": tot["confusion"] / tot["total"]}
 
 
-def apply_filter(name, meeting, you, mic, oth, mine, theirs):
+def apply_filter(name, meeting, you, mic, oth, mine, theirs, diar=()):
+    """none | oracle | level:T | gated:T | gatedseg:T | gatedany:T, each optionally with "+match" (M14).
+    gated* change the mic words only (the app doesn't filter the call audio's words); the call-audio words get
+    level:T as in M04, so the comparison with level:T is like for like."""
     if name == "none":
         return mic, oth
     if name == "oracle":
         return bl.oracle(mic, mine, theirs), bl.oracle(oth, theirs, mine)
-    t = float(name.split(":")[1])
+    kind, t = name.split("+")[0].split(":")
+    t = float(t)
     a_mic, a_oth = bl.load(CALLS / f"{meeting}.{you}.mic.wav"), bl.load(CALLS / f"{meeting}.{you}.others.wav")
-    return bl.level_filter(mic, a_mic, a_oth, t), bl.level_filter(oth, a_oth, a_mic, t)
+    kept_oth = bl.level_filter(oth, a_oth, a_mic, t)
+    if kind == "level":
+        kept_mic = bl.level_filter(mic, a_mic, a_oth, t)
+    else:
+        speech = []
+        if kind in ("gated", "gatedany"):
+            speech += [(w["s"], w["e"]) for w in oth]
+        if kind in ("gatedseg", "gatedany"):
+            speech += [(s, e) for s, e, _ in diar]
+        kept_mic = bl.gated_filter(mic, a_mic, a_oth, t, speech)
+    if name.endswith("+match"):
+        kept_mic = bl.drop_matches(kept_mic, oth)
+    return kept_mic, kept_oth
 
 
 def evaluate(engine, filt="none"):
@@ -92,8 +108,8 @@ def evaluate(engine, filt="none"):
         rt = ref_turns(meeting)
         mine = rt.get(you, [])
         theirs = [seg for k, v in rt.items() if k != you for seg in v]
-        mic, oth = apply_filter(filt, meeting, you, mic, oth, mine, theirs)
         diar = [(s, e, f"o_{k}") for s, e, k in load_rttm(path)]
+        mic, oth = apply_filter(filt, meeting, you, mic, oth, mine, theirs, diar)
         words = [{**w, "spk": "you"} for w in mic] + attribute(oth, diar)
         word_rows.append(words_score(meeting, seglst(meeting, words)))
 
@@ -150,7 +166,7 @@ def main():
         results[engine] = {"m02": evaluate(engine, a.filter)}
         if not a.no_m01:
             results[engine]["m01"] = m01_weighted(engine)
-    tag = a.filter.replace(":", "_")
+    tag = a.filter.replace(":", "_").replace("+", "_")
     (M02 / f"results_{tag}.json").write_text(json.dumps(results, indent=1))
     print("| Diarizer | Audio | DER comparable | DER strict | miss | false alarm | confusion | WER | cpWER |")
     print("|---|---|---|---|---|---|---|---|---|")

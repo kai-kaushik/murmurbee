@@ -127,9 +127,7 @@ final class PersonalTrainer {
         }
         do {
             try p.run()
-            process = p
-            Self.childPID.set(Int(p.processIdentifier))
-            if Self.pause.get() { kill(p.processIdentifier, SIGUSR1) }
+            process = p  // childPID is set once the helper says "P ready" (its signal handlers are in place)
         } catch {
             phase = .failed(error.localizedDescription)
         }
@@ -142,6 +140,12 @@ final class PersonalTrainer {
         func i(_ k: Int) -> Int { f.count > k ? Int(f[k]) ?? 0 : 0 }
         func d(_ k: Int) -> Double { f.count > k ? Double(f[k]) ?? 0 : 0 }
         switch (tag, f.count > 1 ? f[1] : "") {
+        case ("P", "ready"):
+            // Signalling before this would kill the helper (SIGUSR1's default action), so the pid is only shared now,
+            // and the helper is told the current state, in case you started dictating while it was launching.
+            guard let pid = process?.processIdentifier else { return }
+            Self.childPID.set(Int(pid))
+            kill(pid, Self.pause.get() ? SIGUSR1 : SIGUSR2)
         case ("P", "prep"): phase = .preparing
         case ("P", "cur"): phase = .checkingCurrent(done: i(2), total: i(3))
         case ("P", "train"): phase = .training(step: i(2), total: i(3), loss: f.count > 4 ? Float(f[4]) : nil)

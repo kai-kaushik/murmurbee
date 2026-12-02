@@ -23,15 +23,31 @@ enum MeetingTranscript {
         return 20 * log10((sum / Double(end - start)).squareRoot() + 1e-9)
     }
 
-    /// Your words, without what the mic only overheard from the speakers. A word stays if it is no more than 3 dB
-    /// quieter on the mic than in the call audio (M04), and the call audio doesn't have the same word within 1 s (M06).
-    static func keepMicWords(_ mic: [MeetingWord], call: [MeetingWord], micAudio: [Float], callAudio: [Float]) -> [MeetingWord] {
+    /// What happened to the mic's words (counts only, for the meeting log).
+    struct MicFilter: Sendable {
+        var kept: [MeetingWord] = []
+        var echoes = 0  // the call audio had the same word within 1 s
+        var quiet = 0   // said over someone on the call, and quieter on the mic than in the call audio
+    }
+
+    /// Your words, without what the mic only overheard from the speakers. A word goes if the call audio has the same
+    /// word within 1 s (M06), or if someone on the call is speaking within 0.3 s of it and it is more than 3 dB
+    /// quieter on the mic than in the call audio (M04). The loudness test only applies while the call audio has
+    /// words (M14): on its own it also removed everything you said whenever the other side's line was noisy, because
+    /// steady noise in the call audio can be louder than your voice is on the mic.
+    static func keepMicWords(_ mic: [MeetingWord], call: [MeetingWord], micAudio: [Float], callAudio: [Float]) -> MicFilter {
         var heard: [String: [Double]] = [:]
         for c in call { heard[letters(c.w), default: []].append(c.s) }
-        return mic.filter { w in
-            guard level(micAudio, w) - level(callAudio, w) >= -3 else { return false }
-            return !(heard[letters(w.w)] ?? []).contains { abs($0 - w.s) < 1.0 }
+        let spoken = call.sorted { $0.e < $1.e }
+        var out = MicFilter()
+        for w in mic {
+            if (heard[letters(w.w)] ?? []).contains(where: { abs($0 - w.s) < 1.0 }) { out.echoes += 1; continue }
+            let i = spoken.partitioningIndex { $0.e + 0.3 >= w.s }
+            let overCall = i < spoken.count && spoken[i...].prefix(8).contains { $0.s - 0.3 <= w.e }
+            if overCall, level(micAudio, w) - level(callAudio, w) < -3 { out.quiet += 1; continue }
+            out.kept.append(w)
         }
+        return out
     }
 
     /// The speaker of each word: most overlap with a diarized segment, else the nearest segment. `segments` are

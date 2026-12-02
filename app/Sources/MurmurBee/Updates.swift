@@ -50,6 +50,14 @@ final class Updates: NSObject, SPUUpdaterDelegate {
 @MainActor
 enum ReleaseNotes {
     static let byVersion: [String: [String]] = [
+        "0.1.14": [
+            "Your side of a call could be missing from the transcript. The microphone now records for the whole call.",
+            "MurmurBee offers to take notes only on real calls: calling apps like Zoom, Teams and FaceTime, or a meeting open in your browser. Talking to an AI chat or recording a voice note no longer brings up the offer.",
+            "Dictation keeps working while meeting notes are being written. The notes wait until you've finished.",
+            "Dictating while your personal model trains no longer stops the training.",
+            "The offer to take notes is a small card: Start or Not now.",
+            "Your words are no longer dropped from the transcript when the other person's line is noisy.",
+        ],
         "0.1.13": [
             "Meetings name themselves from what was discussed, once the notes are written. A name you've typed is never changed.",
             "Hover over a meeting's name to see the pencil, then click to rename it.",

@@ -435,12 +435,18 @@ final class MeetingBar {
 
 struct MeetingBarView: View {
     let meetings: MeetingController
+    /// For snapshots: the offer card without a call going on.
+    var previewOffer = false
+    private var showsOffer: Bool {
+        if case .offering = meetings.phase { return true }
+        return previewOffer
+    }
     private let text = Color(red: 0xF7 / 255, green: 0xEF / 255, blue: 0xE0 / 255)
     private let quiet = Color(red: 0xC9 / 255, green: 0xBB / 255, blue: 0xA3 / 255)
 
     var body: some View {
         Group {
-            if case .offering(let app) = meetings.phase { offer(app) } else { recording }
+            if showsOffer { offer } else { recording }
         }
         .background(RoundedRectangle(cornerRadius: 14).fill(Brand.barNight))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.12)))
@@ -448,22 +454,27 @@ struct MeetingBarView: View {
         .environment(\.colorScheme, .dark)
     }
 
-    private func offer(_ app: CallDetector.App) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(app.name.isEmpty ? "Take notes on this call?" : "Take notes on this \(app.name) call?")
-                    .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(text)
-                Text("No bot joins, so tell people you’re recording.").font(.system(size: 12)).foregroundStyle(quiet)
+    /// Small on purpose: it appears over a call you're already in, so it asks one thing and gets out of the way.
+    /// Turning the offer off for good is a right-click here, or Settings.
+    private var offer: some View {
+        VStack(spacing: 9) {
+            if let bee = Brand.bee {
+                Image(nsImage: bee).resizable().interpolation(.high).frame(width: 26, height: 26)
             }
-            HStack(spacing: 14) {
-                Button("Take notes") { meetings.startRecording() }.buttonStyle(HoneyButton())
-                Button("Not now") { meetings.dismissOffer() }.buttonStyle(.plain).foregroundStyle(quiet)
-                Button("Don’t ask again") { meetings.neverOffer() }.buttonStyle(.plain).foregroundStyle(quiet)
+            Text("Take notes?").font(.system(size: 13, weight: .semibold)).foregroundStyle(text)
+            VStack(spacing: 5) {
+                Button { meetings.startRecording() } label: { Text("Start").frame(maxWidth: .infinity) }
+                    .buttonStyle(HoneyButton())
+                    .help("No bot joins the call, so tell people you’re recording.")
+                Button { meetings.dismissOffer() } label: {
+                    Text("Not now").frame(maxWidth: .infinity).padding(.vertical, 4).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).font(.system(size: 12.5)).foregroundStyle(quiet)
             }
-            .font(.system(size: 12.5))
         }
-        .padding(14)
-        .frame(width: 310, alignment: .leading)
+        .padding(.horizontal, 12).padding(.top, 13).padding(.bottom, 8)
+        .frame(width: 128)
+        .contextMenu { Button("Don’t offer on calls") { meetings.neverOffer() } }
     }
 
     private var recording: some View {

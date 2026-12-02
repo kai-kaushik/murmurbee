@@ -739,3 +739,103 @@ real call.
   2.66 GB (0.1.12, TS3004a) to 0.43 GB (ES2011c); different meetings, so a direction, not a measurement.
 - **Conclusion:** shipped. The app only replaces the name a meeting started with ("Meeting", "Call", "Call on …"),
   never one you typed, and a pencil on hover shows the name can be changed.
+
+### M14: your words going missing on real calls (2 Dec)
+
+- **Why:** Kai said the recordings of his last few meetings felt wrong while the summaries were fine. In the 5 saved
+  meetings, his side is missing for long stretches: no words from him in the first 10 minutes of a 27-minute call
+  in which the other person is answering him, none at all in a 6-minute call, and 182 words in an 11-minute one. The
+  recordings are deleted once the transcript is made, so the cause can't be read off those calls.
+- **Suspect:** M04's loudness test. It compares a mic word's level with the call audio's level over the same span,
+  but the two have unrelated gains: the call audio is a digital stream, the mic is a voice in a room. On call 1
+  (M06) Kai's own words sit at a median of -39 dBFS on the mic (a quarter below -52), and the call audio between the
+  other person's words was at -82 dBFS, so every word passed with room to spare. A line with steady noise on it
+  (an open mic in a busy room) lifts the call audio's floor, and from about -50 dBFS up his words start to fail a
+  test that was only ever meant to catch the speakers' sound.
+- **Change:** the loudness test applies only while the call audio has a transcribed word within 0.3 s of the mic
+  word (someone on the call is actually speaking). The matching rule (same word in the call audio within 1 s, M06)
+  is unchanged.
+- **Prediction** (before running): with noise added to call 1's call audio, the old rule loses most of the words
+  Kai said while the other side was quiet and the new rule keeps them; on AMI the new rule scores within half a point
+  of the old one, because there the level test and the gate nearly always agree.
+- **Setup:**
+  - *Call 1 with a noisy line:* white noise added to the call audio for the whole call at a set level; the words
+    and timings are the ones transcribed from the clean recording (so this assumes noise doesn't change what the
+    recogniser hears; checked once in the app, below). 104 of the mic's 406 words have no word or diarized speech
+    from the call audio near them and no match in it, so they are Kai's; the table counts how many survive.
+  - *AMI:* `evaluate_m02.py --filter gated:-3` against `level:-3`, offline diarizer, dev (48 calls) to choose, then
+    test (63 calls) once. Only the mic rule changes; the call audio's words keep M04's filter. Variants gated on the
+    diarizer's speech instead of words, or on either, were run on dev only.
+- **Results:**
+
+| Noise on the call audio | Old rule: mic words kept | of Kai's 104 | New rule: kept | of Kai's 104 |
+|---|---|---|---|---|
+| none (as recorded) | 181 | 104 | 181 | 104 |
+| -60 dBFS | 181 | 104 | 181 | 104 |
+| -50 dBFS | 151 | 80 | 175 | 104 |
+| -45 dBFS | 136 | 70 | 170 | 104 |
+| -40 dBFS | 123 | 61 | 166 | 104 |
+| -35 dBFS | 97 | 49 | 152 | 104 |
+| -30 dBFS | 53 | 26 | 131 | 104 |
+
+| AMI, offline diarizer | WER | cpWER | mic words that were someone else's |
+|---|---|---|---|
+| dev, old rule (level:-3) | 23.2% | 29.0% | 4.5% |
+| dev, new rule (gated:-3) | 23.2% | 29.0% | 4.9% |
+| test, old rule (M04) | 25.0% | 28.6% | 8.3% |
+| test, new rule, once | 24.9% | 28.5% | 8.5% |
+
+  - Through the app's own pipeline (`--meeting-test`), call 1 as recorded keeps 176 of 405 mic words; with -35 dBFS
+    of noise in the call audio it keeps 149, and the recogniser still finds 222 words in the noisy call audio
+    against 220, so the assumption above holds at that level.
+  - Gating on the diarizer's speech, or on either, made no difference on dev that mattered (cpWER 42.3% to 42.4%
+    for all three once the matching rule is added, against 42.4% for the old rule with it). The matching rule
+    itself costs 13 points on AMI, where everyone is in one room and your own words are in the "call audio" too;
+    that doesn't happen on a real call, so it says nothing about the rule there.
+- **Result against the prediction:** confirmed on both counts.
+- **Conclusions:**
+  - The old rule does remove your words when the other side's line is noisy, and the gate stops that at no cost on
+    AMI. Shipped in the app (`MeetingTranscript.keepMicWords`).
+  - This shows the rule could have caused what Kai saw, not that it did: those recordings are gone. The app now
+    writes one line per meeting to `meetings.log` (counts only: mic words, how many the matching rule and the
+    loudness rule removed, call words, and the share of each channel's seconds that had sound), so the next thin
+    transcript can be traced to a silent channel, the recogniser or the filter.
+  - Found by reading the recorder, not measured: if the mic failed to restart after a device change it stayed off
+    for the rest of the call, and the call tap kept its old format if the output device changed format without
+    changing identity (a Bluetooth headset entering call mode). Both now recover within a few seconds.
+  - Still open: words said over the other person are judged on level alone, and through speakers your voice on the
+    mic is quieter than theirs (-39 against -33 dBFS at the median on call 1), so those are lost. The same-word,
+    louder-copy comparison M04 suggested is the next thing to try, on calls kept for the purpose.
+
+### M14b: the first kept recordings (2 Dec)
+
+- **Why:** M14 could only show that the loudness rule might have removed Kai's side. The next two recordings were
+  kept (his choice, on his Mac only), and `meetings.log` now has counts for each.
+- **What they showed:**
+
+| Recording | Mic words | Kept | Removed as echo | Removed by loudness | Mic seconds with sound | Call words |
+|---|---|---|---|---|---|---|
+| 48.6-minute call, through speakers | 6,450 | 4,494 | 1,842 | 114 | 83% | 2,029 |
+| 4.5-minute voice chat in a browser | 0 | 0 | 0 | 0 | 0% | 475 |
+
+  - The call is healthy: his side is there, and the loudness rule removed 114 words (1.8% of the mic's).
+  - The voice chat has an **empty mic file**: a WAV header and nothing else. So this transcript, like the thin ones
+    of 21 Nov, lost his side before any filter ran. M14's rule was not the cause here.
+- **Cause, from the system log of that recording:** the mic engine started 891 times in 4.5 minutes and never ran
+  for longer than a few milliseconds. `MeetingRecorder` made a new `AVAudioEngine` on every restart. A new engine
+  comes up on the system's own route and was then moved to the wanted device, and moving it is itself a
+  configuration change: the engine stops, posts the change, the recorder restarts it with another new engine, and
+  so on. Whether the first start survives is a race (the 48-minute call won it that morning, on the same build),
+  which is why some calls were whole and others had no "you" at all.
+- **Fix:** one engine for the whole recording; the device is only set when it isn't the system default and the
+  engine isn't already on it; at most 5 restarts in 10 s, after which a chosen device is given up for the default.
+  `meetings.log` also records how often each channel was restarted.
+- **Check** (`MurmurBee --record-test`, a signed build, 8 s each): on the default mic, 9.9 s of audio and no
+  restarts; with a different device forced (the case that looped), one restart and 8.2 s of audio.
+- **Conclusions:**
+  - The missing side was a recording fault, not a transcription one. M14's change stays (it costs nothing on AMI
+    and removes a real failure with a noisy line), but it wasn't what Kai saw.
+  - Dictation's recorder sets its device the same way but keeps one engine, so it can't loop; its first use after
+    launch could still lose the same race once. Not seen, not changed.
+  - Counting words per channel after every meeting is what found this in one recording. Worth keeping.
+

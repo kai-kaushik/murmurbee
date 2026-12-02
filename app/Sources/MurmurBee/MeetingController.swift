@@ -125,11 +125,13 @@ final class MeetingController {
             }
             let apps = CallDetector.appsUsingMicrophone()
             if apps.isEmpty { seen = nil; declined = nil }
+            // Not everything using the mic is a call: a browser counts only with a meeting open in it.
+            let calls = apps.compactMap(CallDetector.asCall)
             if case .offering = phase {
-                if apps.isEmpty || Date().timeIntervalSince(offeredAt) > 60 { dismissOffer() }
+                if calls.isEmpty || Date().timeIntervalSince(offeredAt) > 60 { dismissOffer() }
                 return
             }
-            guard let app = apps.first(where: { $0.bundle != declined }) else { return }
+            guard let app = calls.first(where: { $0.bundle != declined }) else { seen = nil; return }
             if seen?.app != app { seen = (app, Date()) }
             if let seen, Date().timeIntervalSince(seen.since) >= Self.noticeCallAfter {
                 offeredAt = Date()
@@ -195,6 +197,7 @@ final class MeetingController {
         guard phase == .recording, let id = currentID else { return }
         recorder.stop()
         let duration = Date().timeIntervalSince(started)
+        MeetingPipeline.log("meeting \(id): recorded \(Int(duration)) s; mic restarted \(recorder.micRestarts) times, call audio \(recorder.callRestarts)")
         currentID = nil
         declined = CallDetector.appsUsingMicrophone().first?.bundle  // stopped by hand mid-call: don't offer again
         seen = nil
@@ -320,8 +323,10 @@ final class MeetingController {
         let t = try await MeetingPipeline.transcribe(dir: dir) { line in
             Task { @MainActor [weak self] in self?.progress[id] = line }
         }
+        let minutes = (meetings.first(where: { $0.id == id })?.durationS ?? 0) / 60
+        MeetingPipeline.log("meeting \(id): \(String(format: "%.1f", minutes)) min; \(t.summary)")
         guard !t.text.isEmpty else {
-            try? FileManager.default.removeItem(at: dir)
+            discardAudio(dir, id)
             throw MeetingError.noSpeech
         }
         await updated(id) {
@@ -330,7 +335,18 @@ final class MeetingController {
             $0.vocab = t.vocab.joined(separator: "; ")
         }
         // The transcript is safely saved, so the recording goes now, before the slow part.
-        try? FileManager.default.removeItem(at: dir)
+        discardAudio(dir, id)
+    }
+
+    /// Deletes a meeting's recording, unless you've asked for the next few to be kept to look into a transcript
+    /// problem:  defaults write com.murmurbee.app keepMeetingAudio -int 3
+    /// Each kept recording counts that number down, so it turns itself off. A kept recording stays on this Mac, in
+    /// the meeting's folder, and goes when the meeting is deleted.
+    private func discardAudio(_ dir: URL, _ id: Int64) {
+        let left = UserDefaults.standard.integer(forKey: "keepMeetingAudio")
+        guard left > 0 else { try? FileManager.default.removeItem(at: dir); return }
+        UserDefaults.standard.set(left - 1, forKey: "keepMeetingAudio")
+        MeetingPipeline.log("meeting \(id): recording kept in \(dir.path) (\(left - 1) more to keep)")
     }
 
     /// The notes model in use, downloading it the first time: the bigger one if you chose it and the Mac can run it.

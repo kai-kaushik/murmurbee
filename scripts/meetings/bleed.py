@@ -43,3 +43,30 @@ def inside(t, segs):
 def oracle(words, mine, theirs):
     """Keep words said while `mine` was talking and not only while `theirs` was (midpoint)."""
     return [w for w in words if inside((w["s"] + w["e"]) / 2, mine)]
+
+
+def letters(t):
+    return "".join(c for c in t.lower() if c.isascii() and c.isalnum())
+
+
+def near(w, spans, pad):
+    return any(s - pad <= w["e"] and w["s"] <= e + pad for s, e in spans)
+
+
+def gated_filter(words, own, other, t, speech, pad=0.3):
+    """M14: the level test, but only while the other channel has speech (`speech`: (start, end) spans, from that
+    channel's transcribed words or its diarizer) within `pad` seconds of the word. A word said while the other
+    channel has no speech is kept whatever the levels, so steady noise on the other channel can't remove it."""
+    if not words:
+        return []
+    diff = levels(own, words) - levels(other, words)
+    spans = sorted(speech)
+    return [w for w, d in zip(words, diff) if d >= t or not near(w, spans, pad)]
+
+
+def drop_matches(words, other_words, window=1.0):
+    """M06's rule: drop a word if the other channel has the same word within `window` seconds."""
+    heard = {}
+    for o in other_words:
+        heard.setdefault(letters(o["w"]), []).append(o["s"])
+    return [w for w in words if not any(abs(x - w["s"]) < window for x in heard.get(letters(w["w"]), []))]

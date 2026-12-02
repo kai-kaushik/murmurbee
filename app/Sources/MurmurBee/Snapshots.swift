@@ -49,6 +49,7 @@ enum Snapshots {
         save(HubView(model: meetings, store: Store(), settings: .shared, permissions: p, deleteHistory: {})
                 .frame(width: 920, height: 640), "hub-meetings-recording", dir)
         save(MeetingBarView(meetings: .shared).padding(20).background(Color.gray), "meeting-bar", dir)
+        save(MeetingBarView(meetings: .shared, previewOffer: true).padding(20).background(Color.gray), "meeting-offer", dir)
         let busy = Meeting(id: 4, date: Date(), title: "Meeting", durationS: 300, status: .processing, transcript: "")
         MeetingController.shared.preview([busy], selected: 4, progress: [4: "Working out who said what…"])
         save(HubView(model: meetings, store: Store(), settings: .shared, permissions: p, deleteHistory: {})

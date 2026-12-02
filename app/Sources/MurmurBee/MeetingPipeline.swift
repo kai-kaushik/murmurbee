@@ -12,7 +12,42 @@ enum MeetingPipeline {
         var text = ""
         var you: String?
         var vocab: [String] = []
-        var micWords = 0, micKept = 0, callWords = 0, speakers = 0
+        var micWords = 0, micKept = 0, micEchoes = 0, micQuiet = 0, callWords = 0, speakers = 0
+        /// Share of each channel's seconds with sound at speaking level; nil when it wasn't measured.
+        var micSound: Double?, callSound: Double?
+
+        /// Counts only, never what was said: enough to tell afterwards whether a thin transcript came from a silent
+        /// channel, from the recogniser, or from the filter that removes the speakers' sound from your mic.
+        var summary: String {
+            func pct(_ x: Double?) -> String { x.map { "\(Int(($0 * 100).rounded()))%" } ?? "?" }
+            return "mic \(micWords) words, kept \(micKept) (echo \(micEchoes), under the call \(micQuiet)), sound \(pct(micSound)); "
+                + "call \(callWords) words, \(speakers) speakers, sound \(pct(callSound))"
+        }
+    }
+
+    /// Share of a channel's seconds that had sound at speaking level (above -50 dBFS, as the recorder uses).
+    static func soundShare(_ audio: [Float]) -> Double {
+        let second = Int(MeetingRecorder.rate)
+        guard audio.count >= second else { return 0 }
+        var loud = 0, total = 0
+        for start in stride(from: 0, to: audio.count - second + 1, by: second) {
+            var sum: Float = 0
+            for x in audio[start..<start + second] { sum += x * x }
+            if (sum / Float(second)).squareRoot() > 0.003 { loud += 1 }
+            total += 1
+        }
+        return Double(loud) / Double(total)
+    }
+
+    /// A small local log of meetings (counts, no content), next to training.log.
+    static func log(_ line: String) {
+        let url = ModelStore.directory.deletingLastPathComponent().appendingPathComponent("meetings.log")
+        let entry = ISO8601DateFormatter().string(from: Date()) + " " + line + "\n"
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(Data(entry.utf8)); try? h.close()
+        } else {
+            try? Data(entry.utf8).write(to: url)
+        }
     }
 
     /// Reads mic.wav and call.wav from `dir`. `status` gets short progress lines.
@@ -40,15 +75,21 @@ enum MeetingPipeline {
             // Nothing played through the Mac: an in-person meeting, so the mic holds everyone and no voice is "you".
             let labelled = MeetingTranscript.label(MeetingTranscript.attribute(mic, try await segments(micURL, diarizer)), from: 1)
             out.speakers = Set(labelled.map(\.spk)).count
+            out.micKept = mic.count
             spoken = labelled
         } else {
             let others = MeetingTranscript.label(MeetingTranscript.attribute(call, try await segments(callURL, diarizer)), from: 2)
             let converter = AudioConverter()
-            let kept = MeetingTranscript.keepMicWords(mic, call: call, micAudio: try converter.resampleAudioFile(micURL),
-                                                      callAudio: try converter.resampleAudioFile(callURL))
+            let micAudio = try converter.resampleAudioFile(micURL), callAudio = try converter.resampleAudioFile(callURL)
+            let filtered = MeetingTranscript.keepMicWords(mic, call: call, micAudio: micAudio, callAudio: callAudio)
+            let kept = filtered.kept
             let you = PostEdit.userNames.last ?? "You"
             out.you = you
             out.micKept = kept.count
+            out.micEchoes = filtered.echoes
+            out.micQuiet = filtered.quiet
+            out.micSound = soundShare(micAudio)
+            out.callSound = soundShare(callAudio)
             out.speakers = Set(others.map(\.spk)).count
             spoken = (kept.map { w in var w = w; w.spk = you; return w } + others).sorted { $0.s < $1.s }
         }
@@ -95,8 +136,17 @@ enum MeetingPipeline {
     private static func generate(prompt: String, container: ModelContainer, maxTokens: Int) async throws -> String {
         let input = try await container.prepare(input: UserInput(chat: [.user(prompt)],
                                                                  additionalContext: ["enable_thinking": false]))
+        // Dictation comes first. MLX runs one thing at a time, and a dictation's clean-up waited 19 s behind these
+        // notes (2 Dec), so the notes stop between pieces of the prompt and between words while you dictate.
+        var parameters = GenerateParameters(maxTokens: maxTokens, temperature: 0)
+        parameters.prefill.progress = { _, _ in Dictation.wait() }
+        let settled = parameters
+        let stream = try await container.perform(nonSendable: input) { context, input in
+            try MLXLMCommon.generate(input: input, parameters: settled, context: context,
+                                     components: GenerationComponents(logitProcessorFactory: { YieldToDictation() }))
+        }
         var out = ""
-        for await event in try await container.generate(input: input, parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0)) {
+        for await event in stream {
             if let chunk = event.chunk { out += chunk }
             if Cleaner.isLooping(out) { break }
         }
@@ -107,3 +157,22 @@ enum MeetingPipeline {
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
+/// Set while you're dictating, so slower work on the same GPU (writing meeting notes) can stand aside.
+enum Dictation {
+    static let active = Flag()
+
+    /// Blocks while a dictation is in progress. A dictation is capped at 10 minutes, so this never waits longer.
+    static func wait() {
+        let start = Date()
+        while active.get(), Date().timeIntervalSince(start) < Recorder.maxSeconds + 30 { Thread.sleep(forTimeInterval: 0.05) }
+    }
+}
+
+/// Changes nothing about what the model writes: it is only a place to pause between words.
+private struct YieldToDictation: LogitProcessor {
+    mutating func prompt(_ prompt: MLXArray) {}
+    func process(logits: MLXArray) -> MLXArray { Dictation.wait(); return logits }
+    mutating func didSample(token: MLXArray) {}
+}
+

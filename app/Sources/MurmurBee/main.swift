@@ -15,11 +15,14 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--train-person
     setvbuf(stdout, nil, _IOLBF, 0)
     signal(SIGUSR1, SIG_IGN); signal(SIGUSR2, SIG_IGN)
     let pauseSource = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .global())
-    pauseSource.setEventHandler { PersonalTrainer.pause.set(true) }
+    // @Sendable: these run on a background queue, so they must not inherit top-level code's main-actor isolation
+    // (Swift 6 traps when a main-actor closure runs off the main thread, which killed training whenever you dictated).
+    pauseSource.setEventHandler { @Sendable in PersonalTrainer.pause.set(true) }
     pauseSource.resume()
     let resumeSource = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .global())
-    resumeSource.setEventHandler { PersonalTrainer.pause.set(false) }
+    resumeSource.setEventHandler { @Sendable in PersonalTrainer.pause.set(false) }
     resumeSource.resume()
+    print("P ready")  // the app sends pause/resume signals only after this, so none arrive before the handlers exist
     let user = CommandLine.arguments[2], resume = CommandLine.arguments.contains("--resume")
     Task {
         do {
@@ -65,6 +68,53 @@ if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--train-test" 
         exit(0)
     }
     RunLoop.main.run()
+}
+
+// Records both channels for a few seconds, as a meeting would, and reports whether audio arrived (no speech
+// recognition, nothing kept):  MurmurBee --record-test <dir> <seconds> [microphone UID]
+// Run through `open -n -a MurmurBee --args …` so macOS applies MurmurBee's own microphone permission.
+if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--record-test" {
+    let a = CommandLine.arguments
+    let dir = URL(fileURLWithPath: a[2]), seconds = Double(a[3]) ?? 8
+    let recorder = MeetingRecorder()
+    var lines: [String] = []
+    do {
+        let device = a.count > 4 ? AudioDevices.inputs().first(where: { $0.uid == a[4] })?.id : nil
+        try recorder.start(in: dir, device: device)
+        let ticks = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in recorder.followOutput() }
+        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        ticks.invalidate()
+        recorder.stop()
+        for name in ["mic", "call"] {
+            let url = dir.appendingPathComponent("\(name).wav")
+            let frames = (try? AVAudioFile(forReading: url))?.length ?? 0
+            lines.append(String(format: "%@ %.1f s of audio for %.0f s recorded", name, Double(frames) / MeetingRecorder.rate, seconds))
+            try? FileManager.default.removeItem(at: url)
+        }
+        lines.append("mic restarted \(recorder.micRestarts) times, call audio \(recorder.callRestarts)")
+    } catch { lines.append("failed: \(error.localizedDescription)") }
+    try? lines.joined(separator: "\n").write(to: dir.appendingPathComponent("record-test.txt"), atomically: true, encoding: .utf8)
+    exit(0)
+}
+
+// What the call detector sees right now, written to a file:  MurmurBee --call-check <file> [titles]
+// "titles" also lists the browser titles it read (to work out why a meeting wasn't recognised).
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--call-check" {
+    var lines = ["accessibility \(AXIsProcessTrusted() ? "allowed" : "not allowed")"]
+    for app in CallDetector.appsUsingMicrophone() {
+        _ = CallDetector.asCall(app)  // starts the look at a browser's tabs
+        Thread.sleep(forTimeInterval: 2)
+        lines.append("mic in use by \(app.bundle) (\(app.name)): \(CallDetector.asCall(app).map { "a call, \($0.name)" } ?? "not a call")")
+    }
+    for family in ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.", "com.microsoft.edgemac", "com.brave.Browser"] {
+        let (windows, tabs) = CallDetector.titles(in: family)
+        guard !windows.isEmpty || !tabs.isEmpty else { continue }
+        let recording = tabs.filter(CallDetector.isRecording(tab:))
+        lines.append("\(family): \(windows.count) windows, \(tabs.count) tabs, \(recording.count) using the mic or camera; meeting: \(CallDetector.meeting(in: family) ?? "none")")
+        if CommandLine.arguments.count > 3 { lines += (windows.map { "  window: " + $0 } + recording.map { "  recording: " + $0 }).map { String($0.prefix(90)) } }
+    }
+    try? lines.joined(separator: "\n").write(toFile: CommandLine.arguments[2], atomically: true, encoding: .utf8)
+    exit(0)
 }
 
 #if DEBUG
@@ -210,6 +260,7 @@ if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--meeting-test
             let r = try await MeetingPipeline.transcribe(dir: URL(fileURLWithPath: a[2])) { print($0) }
             print(String(format: "transcript %.1fs: mic %d words, %d kept, call %d words, %d speakers, you %@, vocab %d",
                          Date().timeIntervalSince(t), r.micWords, r.micKept, r.callWords, r.speakers, r.you ?? "-", r.vocab.count))
+            print(r.summary)
             let typed = a.count > 4 ? (try String(contentsOfFile: a[4], encoding: .utf8)) : ""
             try r.text.write(toFile: a[2] + "/app-transcript.txt", atomically: true, encoding: .utf8)
             t = Date()
@@ -277,6 +328,11 @@ if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--notes-test" 
             let you = a.count > 6 ? a[6] : nil
             let vocab = a.count > 7 ? a[7].components(separatedBy: "; ") : []
             let prompt = MeetingPrompt.notes(you: you, vocab: vocab, typed: typed, transcript: try String(contentsOfFile: a[2], encoding: .utf8))
+            // MB_DICTATE="5,20": behave as if a dictation ran from second 5 to second 20, to check the notes wait.
+            if let span = ProcessInfo.processInfo.environment["MB_DICTATE"]?.split(separator: ",").compactMap({ Double($0) }), span.count == 2 {
+                DispatchQueue.global().asyncAfter(deadline: .now() + span[0]) { Dictation.active.set(true); print(String(format: "%.1fs dictating", Date().timeIntervalSince(t))) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + span[1]) { Dictation.active.set(false); print(String(format: "%.1fs done dictating", Date().timeIntervalSince(t))) }
+            }
             let (notes, title) = try await MeetingPipeline.writeNotes(prompt: prompt, model: URL(fileURLWithPath: a[3]))
             try notes.write(toFile: a[4], atomically: true, encoding: .utf8)
             print(String(format: "notes %.1fs, %d words, memory left in use %.2f GB", Date().timeIntervalSince(t),
@@ -332,6 +388,17 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--watch-check"
         exit(0)
     }
     RunLoop.main.run()
+}
+
+// How browser titles are read by the call detector:  MurmurBee --titles-check
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--titles-check" {
+    for t in ["Meet - abc-defg-hij - Camera and microphone recording", "Meet – abc-defg-hij", "Google Meet - Inactive tab - 204 MB freed up",
+              "ChatGPT - Microphone recording", "Claude - Microphone recording - Memory usage - 300 MB", "Weekly sync | Microsoft Teams - Camera or microphone recording",
+              "Zoom Meeting - Audio playing", "Launch Meeting - Zoom", "How to zoom in on a Mac - Google Search", "Recording studio tips - YouTube - Audio playing",
+              "Voice Recorder - Microphone recording", "Meeting notes - Google Docs"] {
+        print("\(CallDetector.isRecording(tab: t) ? "mic " : "    ") \((CallDetector.meetingService(title: t) ?? "-").padding(toLength: 16, withPad: " ", startingAt: 0)) \(t)")
+    }
+    exit(0)
 }
 
 // Renders the windows to PNGs for review:  MurmurBee --snapshot <dir>
