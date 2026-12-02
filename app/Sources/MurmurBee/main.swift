@@ -70,9 +70,12 @@ if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--train-test" 
     RunLoop.main.run()
 }
 
+#if DEBUG
+// Developer test modes, left out of release builds. The two below use the microphone and Accessibility, so in a
+// release build any program could run them to borrow MurmurBee's permissions; they must stay debug-only.
+
 // Records both channels for a few seconds, as a meeting would, and reports whether audio arrived (no speech
 // recognition, nothing kept):  MurmurBee --record-test <dir> <seconds> [microphone UID]
-// Run through `open -n -a MurmurBee --args …` so macOS applies MurmurBee's own microphone permission.
 if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--record-test" {
     let a = CommandLine.arguments
     let dir = URL(fileURLWithPath: a[2]), seconds = Double(a[3]) ?? 8
@@ -116,9 +119,6 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--call-check" 
     try? lines.joined(separator: "\n").write(toFile: CommandLine.arguments[2], atomically: true, encoding: .utf8)
     exit(0)
 }
-
-#if DEBUG
-// Developer test modes, left out of release builds.
 
 // Imports Wispr Flow's history into a scratch database twice (to check nothing is added twice); never touches the
 // real history or dictionary:  MurmurBee --import-wispr-test <scratch.sqlite>

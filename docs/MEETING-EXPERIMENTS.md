@@ -838,4 +838,8 @@ real call.
   - Dictation's recorder sets its device the same way but keeps one engine, so it can't loop; its first use after
     launch could still lose the same race once. Not seen, not changed.
   - Counting words per channel after every meeting is what found this in one recording. Worth keeping.
+- **Correction, same day:** the check above ran on a release build, which meant `--record-test` and `--call-check`
+  were in the 0.1.14 that first went out (build 15). In a release build any program on the Mac could run them to
+  use MurmurBee's microphone and Accessibility permissions, so they are debug-only from build 16, which replaced
+  build 15 within the hour.
 
