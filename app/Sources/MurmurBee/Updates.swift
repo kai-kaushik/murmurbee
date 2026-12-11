@@ -50,6 +50,14 @@ final class Updates: NSObject, SPUUpdaterDelegate {
 @MainActor
 enum ReleaseNotes {
     static let byVersion: [String: [String]] = [
+        "0.1.15": [
+            "Connect Claude, Codex or another AI assistant to MurmurBee, and it can read your meetings and dictations to answer questions about them. It runs on your Mac and can only read. Settings shows how, and has a switch to turn it off.",
+            "The meeting clock could stop at 0:00 and your side of the call go unrecorded. Recording now carries on when your microphone or speakers misbehave mid-call.",
+            "A meeting no longer fails when MurmurBee can't tell the voices apart. You get the transcript, without speaker names.",
+            "Pressing the dictation key again straight after letting go could make MurmurBee quit. It doesn't any more.",
+            "If your microphone won't start, that dictation fails on its own and the next one works, instead of MurmurBee quitting.",
+            "MurmurBee won't open a second copy of itself.",
+        ],
         "0.1.14": [
             "Your side of a call could be missing from the transcript. The microphone now records for the whole call.",
             "MurmurBee offers to take notes only on real calls: calling apps like Zoom, Teams and FaceTime, or a meeting open in your browser. Talking to an AI chat or recording a voice note no longer brings up the offer.",

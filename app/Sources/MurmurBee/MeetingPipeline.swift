@@ -73,12 +73,12 @@ enum MeetingPipeline {
         var spoken: [MeetingWord]
         if call.isEmpty {
             // Nothing played through the Mac: an in-person meeting, so the mic holds everyone and no voice is "you".
-            let labelled = MeetingTranscript.label(MeetingTranscript.attribute(mic, try await segments(micURL, diarizer)), from: 1)
+            let labelled = MeetingTranscript.label(MeetingTranscript.attribute(mic, await segments(micURL, diarizer)), from: 1)
             out.speakers = Set(labelled.map(\.spk)).count
             out.micKept = mic.count
             spoken = labelled
         } else {
-            let others = MeetingTranscript.label(MeetingTranscript.attribute(call, try await segments(callURL, diarizer)), from: 2)
+            let others = MeetingTranscript.label(MeetingTranscript.attribute(call, await segments(callURL, diarizer)), from: 2)
             let converter = AudioConverter()
             let micAudio = try converter.resampleAudioFile(micURL), callAudio = try converter.resampleAudioFile(callURL)
             let filtered = MeetingTranscript.keepMicWords(mic, call: call, micAudio: micAudio, callAudio: callAudio)
@@ -108,10 +108,18 @@ enum MeetingPipeline {
         return buildWordTimings(from: result.tokenTimings ?? []).map { MeetingWord(w: $0.word, s: $0.startTime, e: $0.endTime) }
     }
 
-    private static func segments(_ url: URL, _ diarizer: OfflineDiarizerManager) async throws -> [(Double, Double, String)] {
-        try await diarizer.process(url).segments
-            .map { (Double($0.startTimeSeconds), Double($0.endTimeSeconds), $0.speakerId) }
-            .sorted { $0.0 < $1.0 }
+    /// Who spoke when. If the diarizer fails (on 10 Dec it said "No speech detected" for a 77-minute call that had
+    /// plenty, and the whole meeting was lost), the words are kept under one speaker instead: a transcript without
+    /// names beats none.
+    private static func segments(_ url: URL, _ diarizer: OfflineDiarizerManager) async -> [(Double, Double, String)] {
+        do {
+            return try await diarizer.process(url).segments
+                .map { (Double($0.startTimeSeconds), Double($0.endTimeSeconds), $0.speakerId) }
+                .sorted { $0.0 < $1.0 }
+        } catch {
+            log("speaker detection failed on \(url.lastPathComponent), so one speaker for all of it: \(error.localizedDescription)")
+            return []
+        }
     }
 
     /// Loads the notes model, writes the notes and a short name for the meeting, and lets the model go again, so its

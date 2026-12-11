@@ -4,11 +4,12 @@
 set -euo pipefail
 cd "${0:A:h}"
 
-DD=build.noindex/dd  # .noindex keeps Spotlight from listing a second copy of the app
+DD="${MB_DD:-build.noindex/dd}"  # .noindex keeps Spotlight from listing a second copy of the app
 APP="${MB_APP:-build.noindex/MurmurBee.app}"  # MB_APP: build elsewhere (e.g. while experiments use this copy)
 
 xcodebuild -scheme MurmurBee -configuration Release -destination 'platform=macOS,arch=arm64' \
-  -derivedDataPath "$DD" -skipMacroValidation -skipPackagePluginValidation build -quiet
+  -derivedDataPath "$DD" -skipMacroValidation -skipPackagePluginValidation \
+  ${MB_FLAGS:+"$MB_FLAGS"} build -quiet  # MB_FLAGS: one extra build setting (build_probe.sh)
 
 PRODUCTS="$DD/Build/Products/Release"
 rm -rf "$APP"
@@ -40,8 +41,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>MurmurBee</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.14</string>
-  <key>CFBundleVersion</key><string>16</string>
+  <key>CFBundleShortVersionString</key><string>0.1.15</string>
+  <key>CFBundleVersion</key><string>17</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>SUFeedURL</key><string>https://murmurbee.com/appcast.xml</string>
   <key>SUPublicEDKey</key><string>RefVcQGGvefHH5JAxg5BFPRGZD1Z4A4YHtBG03PEKfA=</string>

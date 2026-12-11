@@ -51,7 +51,8 @@ final class Session {
         poller = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
-                guard let self else { return }
+                // Once stopped, the recorder may already belong to the next dictation.
+                guard let self, !Task.isCancelled else { return }
                 self.onLevel(self.recorder.currentLevel)
                 self.maybeCut()
             }
@@ -64,11 +65,18 @@ final class Session {
         tasks.forEach { $0.cancel() }
     }
 
-    func finish() async -> Result {
+    /// Stops the mic before returning; only the text takes a moment. Every dictation shares one recorder, and the key
+    /// can go down again before a task gets its turn: when the mic was stopped in the task, that started a second
+    /// recording on top of the first, which crashed.
+    func finish() -> Task<Result, Never> {
         poller?.cancel()
         recorder.stop()
         let total = recorder.count
         if total - committed > Self.sr / 4 { schedule(committed, total) }
+        return Task { await result(total) }
+    }
+
+    private func result(_ total: Int) async -> Result {
         var chunks: [Chunk] = []
         for t in tasks { chunks.append(await t.value) }
         let last = chunks.last ?? Chunk()

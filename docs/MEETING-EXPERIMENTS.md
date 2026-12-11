@@ -843,3 +843,93 @@ real call.
   use MurmurBee's microphone and Accessibility permissions, so they are debug-only from build 16, which replaced
   build 15 within the hour.
 
+
+### M15: can the call window say who is speaking? (9 Dec, one call so far)
+
+- **Question:** the transcript calls everyone but you "Speaker 2". Can the names be filled in from the call's own
+  window, through the Accessibility permission MurmurBee already has, with no screenshots?
+- **Two separate things to find out, per calling app:**
+  - *Names:* is the other people's names text in the window, and for how much of the call?
+  - *Turns:* does anything in the window (a label, a class on a tile) come and go with somebody's voice?
+  - With one other person, names are enough: one other voice, one other name. With more, it needs turns too.
+- **Method:** `SpeakerProbe` looks at the call's window about once a second while a meeting records, and writes what
+  changed, with whether each channel had sound at that moment. `scripts/meetings/speaker_probe.py` scores everything
+  that came and went against the call audio (phi, allowing the marker to lag by up to 3 looks), and, with several
+  other speakers, against their turns in the transcript. Names are masked in its output.
+- **What it reads:** only the app holding the mic, if it's a calling app or a browser; in a browser, only a page on a
+  calling service; in an app that keeps chat in the same window (Slack, Teams), only the parts marked as the call.
+  Chat, caption and message panels, typed fields and any text over 60 characters are left out. The files are
+  readable only by you, go with the meeting when it's deleted, and are never committed.
+- **Only on Kai's Mac:** compiled in by `build_probe.sh` alone. `make_dmg.sh` refuses to package it, so it can't
+  reach a release the way M14b's test commands did.
+- **Checks before any call:** `MurmurBee --probe-test` (a made-up call window: finds the people, catches "speaking",
+  writes nothing from the chat panel, a typed field or long text). The analysis on made-up calls finds a marker that
+  follows the voice (phi 0.67 and 0.41 for two people who share the call audio) and reports nothing above 0.2 when
+  the marker is random or absent.
+- **Predictions, made before any call:**
+  1. Google Meet, in front: names yes; turns yes, as a class on the tile.
+  2. Google Meet, in a background tab or a minimised window: nothing, because Chrome doesn't describe hidden pages.
+  3. Slack huddle: names yes, once the app is asked for its accessibility tree; turns unsure.
+  4. Zoom: names yes with the participants panel or gallery; turns unsure, since Zoom draws its own video tiles.
+  5. A look costs under 300 ms at the median.
+- **Worth building if:** names are there for at least 80% of looks in the app, with no wrong name on a call with one
+  other person. Turns are worth using at phi 0.5 or better on two calls. Below that, offer the names as choices when
+  renaming a speaker, and don't fill any in.
+- **Limits:** it can only show what these apps expose now, and any update to them can change it. Class names in Meet
+  are generated, so a rule that depends on one would have to be found again each time, not written down.
+- **Results so far (meeting 10, Google Meet in Chrome, 26 min, four people):**
+  - *Names:* all four people's names were read in 74% of looks. The other 26% found nothing because the Meet tab
+    wasn't readable (background tab or window covered); of the looks where it was, the names were there in about 99%.
+    Prediction 1 held for names, and prediction 2 held: a hidden tab gives nothing. Two non-names came up too (a
+    "Presentation" group and a "Reframe" button), so a filter is needed before anything is filled in.
+  - *Turns:* Meet marks the speaking tile with a class (`kssMZb` on this call). It followed three of the five voices
+    in the transcript at phi 0.51, 0.58 and 0.58, each one near a different person's name; one voice at 0.22 (near a
+    fourth name) and one with nothing. That is at the 0.5 bar on one call.
+  - *Cost:* 150 ms a look at the median (95th percentile 811 ms), under prediction 5; 21 looks ran out of time.
+    Chrome refused `AXManualAccessibility` (-25205) but the page was readable anyway.
+  - *Caveat:* the call audio was empty on this recording (0 words), so every voice came through the mic and the
+    transcript's split into five voices may itself be wrong; the "against the call audio" score couldn't be computed.
+    A second copy of MurmurBee (a debug build without the probe) was running at the same time; it recorded meeting 9
+    a second earlier and meeting 11 (a Slack huddle), so there is no probe data for Slack yet. The app now refuses to
+    run twice.
+
+### M16: the meeting clock that stayed at 0:00, and a meeting lost to the speaker step (10–12 Dec)
+
+- **What happened:** two meetings on 10 Dec went wrong in different ways.
+  - *Meeting 12* (Teams in Chrome, 50 min): the clock on the recording bar stayed at 0:00 for the whole call and
+    nothing stopped it but the Stop button. mic.wav was empty although the mic was restarted 10 times, and call.wav
+    was 90% padding, with a sliver of real audio about every 5 s and no call restart.
+  - *Meeting 13* (77 min): failed outright with "No speech detected in audio".
+- **Evidence for meeting 12:** the speaker probe, which is driven by the once-a-second check, logged looks at 2.7,
+  3.7 and 4.8 s (about 60 ms each) and then nothing until the stop 50 minutes later, so the check stopped running
+  about 5 s in. The system log has one fault from MurmurBee at that moment (17:24:32 local): `HIExceptions FAULT:
+  com.apple.coreaudio.avfaudio`, an Objective-C exception from AVAudioEngine that AppKit caught.
+- **Cause:** at about 5 s the mic had delivered nothing for 3 s, so the check, running inside the clock's Timer on
+  the main thread, restarted the mic, and AVAudioEngine raised while the tap was being put back on. AppKit swallows an
+  exception like that, so the app ran on. But a repeating Timer that an exception passes through is never fired again:
+  a stand-alone test (a 0.2 s Timer that raises on its third firing) fired 3 times in 2.5 s instead of about 12. With
+  the Timer dead, the clock, the mic and call restarts, and auto-stop all stopped. The mic was left half-restarted,
+  which is why it was empty, and the 10 restarts in the log came from device-change notifications, which don't go
+  through the Timer. The call tap was starved for reasons not established, and nothing was left running to restart it.
+  The same fault appears once more in the log, on 9 Dec at 04:44 local, when no meeting was recording; dictation's
+  engine is the likely source, which is not confirmed.
+- **Cause for meeting 13:** the diarizer threw `noSpeechDetected` on call.wav, which had 35 minutes of speech, and
+  the pipeline let that fail the whole meeting. Re-running the same audio on 12 Dec worked, so the failure didn't
+  repeat; its cause is unknown.
+- **Fix (not released yet):**
+  - All recorder device work (start, restarts, the device check, stop) runs on a queue of its own, never on the main
+    thread. Every AVAudioEngine call goes through a small Objective-C catch (`Sources/ObjCTry`), and an engine that
+    raised is replaced by a fresh one at the next restart.
+  - The clock's Timer runs `tick` inside the same catch, so nothing can stop it for good.
+  - Stopping closes both files at once and lets the devices go afterwards. Each restart with its reason, anything
+    slower than 1 s, a check stuck for over 10 s, and any exception go to meetings.log (at most 40 lines a recording).
+  - If speaker detection fails, the words are kept under one speaker instead of the meeting failing.
+- **Checks:** `--recorder-fault-test` raises in the Timer at 2 s and makes the mic restart raise at 4 s (a second tap
+  on the bus). The Timer fired 12 times in 12 s, the restart raised `com.apple.coreaudio.avfaudio: required condition
+  is false: nullptr == Tap()` (the same exception domain as meeting 12's fault) and was caught, the mic came back on
+  a fresh engine at the next check, and both files held 12.4 s. `--record-test` (6 s) still records both channels with
+  no restarts. A call.wav with 0.8 s of speech makes the diarizer find 0 voices and throw `noSpeechDetected`; the
+  transcript is now kept as "Speaker 2: Uh" instead of failing.
+- **Not covered:** why the mic delivered nothing for its first 3 s and why the call tap was starved in meeting 12.
+  The new log lines should show it next time. Dictation's engine (Recorder.swift) still calls `installTap` without the
+  catch.

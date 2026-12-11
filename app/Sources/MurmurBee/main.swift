@@ -2,6 +2,8 @@ import AVFoundation
 import AppKit
 import FluidAudio
 import MLX
+import ObjCTry
+import os
 
 final class TimeBox: @unchecked Sendable {
     private var start: Date?
@@ -70,6 +72,12 @@ if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--train-test" 
     RunLoop.main.run()
 }
 
+// Read-only MCP server for assistants the user connects (Claude, Codex, …):  MurmurBee --mcp
+// Reads only MurmurBee's own history (no mic, audio or Accessibility), so it belongs in release builds.
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--mcp" {
+    MCPServer.run()
+}
+
 #if DEBUG
 // Developer test modes, left out of release builds. The two below use the microphone and Accessibility, so in a
 // release build any program could run them to borrow MurmurBee's permissions; they must stay debug-only.
@@ -83,7 +91,7 @@ if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--record-test"
     var lines: [String] = []
     do {
         let device = a.count > 4 ? AudioDevices.inputs().first(where: { $0.uid == a[4] })?.id : nil
-        try recorder.start(in: dir, device: device)
+        try startForTest(recorder, in: dir, device: device)
         let ticks = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in recorder.followOutput() }
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
         ticks.invalidate()
@@ -97,6 +105,57 @@ if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--record-test"
         lines.append("mic restarted \(recorder.micRestarts) times, call audio \(recorder.callRestarts)")
     } catch { lines.append("failed: \(error.localizedDescription)") }
     try? lines.joined(separator: "\n").write(to: dir.appendingPathComponent("record-test.txt"), atomically: true, encoding: .utf8)
+    exit(0)
+}
+
+/// MeetingRecorder.start is async; the test modes wait for it on the main run loop.
+func startForTest(_ recorder: MeetingRecorder, in dir: URL, device: AudioDeviceID?) throws {
+    let started = OSAllocatedUnfairLock<Result<Void, Error>?>(initialState: nil)
+    Task {
+        do { try await recorder.start(in: dir, device: device); started.withLock { $0 = .success(()) } }
+        catch { started.withLock { $0 = .failure(error) } }
+    }
+    while started.withLock({ $0 }) == nil { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    try started.withLock { $0 }!.get()
+}
+
+// What 10 Dec's frozen meeting clock was, done on purpose: an Objective-C exception raised in the once-a-second
+// Timer, and one raised by AVAudioEngine during a mic restart. Records 12 s and reports whether the Timer kept
+// firing and the mic kept recording afterwards (nothing kept):  MurmurBee --recorder-fault-test <dir>
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--recorder-fault-test" {
+    let dir = URL(fileURLWithPath: CommandLine.arguments[2])
+    let notes = OSAllocatedUnfairLock(initialState: [String]())
+    let recorder = MeetingRecorder(log: { line in notes.withLock { $0.append(line) } })
+    final class Seen: @unchecked Sendable { var fires = 0, caught: [String] = [] }  // main thread only
+    let seen = Seen()
+    var lines: [String] = []
+    do {
+        try startForTest(recorder, in: dir, device: nil)
+        let ticks = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            seen.fires += 1
+            let problem = MBTry {
+                recorder.followOutput()
+                if seen.fires == 2 { NSException(name: .genericException, reason: "test exception in the Timer", userInfo: nil).raise() }
+                if seen.fires == 4 { recorder.raiseOnRestartForTest() }
+            }
+            if let problem { seen.caught.append("caught in the Timer: \(problem)") }
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(12))
+        ticks.invalidate()
+        recorder.stop()
+        lines += seen.caught
+        lines.append("Timer fired \(seen.fires) times in 12 s")
+        for name in ["mic", "call"] {
+            let url = dir.appendingPathComponent("\(name).wav")
+            let frames = (try? AVAudioFile(forReading: url))?.length ?? 0
+            lines.append(String(format: "%@ %.1f s of audio for 12 s recorded", name, Double(frames) / MeetingRecorder.rate))
+            try? FileManager.default.removeItem(at: url)
+        }
+        lines.append("mic restarted \(recorder.micRestarts) times, call audio \(recorder.callRestarts)")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))  // the recorder's own lines from stopping
+        lines += notes.withLock { $0 }.map { "recorder: " + $0 }
+    } catch { lines.append("failed: \(error.localizedDescription)") }
+    try? lines.joined(separator: "\n").write(to: dir.appendingPathComponent("fault-test.txt"), atomically: true, encoding: .utf8)
     exit(0)
 }
 
@@ -296,6 +355,44 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--fetch-pinned
     RunLoop.main.run()
 }
 
+// Checks the speaker probe on a made-up call window of our own (never another app's):  MurmurBee --probe-test <out.jsonl>
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--probe-test" {
+    SpeakerProbeTest.run(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+}
+
+// Letting go of the key and pressing it again before anything else has run, which crashed on 9 Dec (the second
+// dictation started on a mic the first hadn't let go of). Uses the mic for about 2 s; keeps nothing:
+//   MurmurBee --repress-test
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--repress-test" {
+    Task { @MainActor in
+        let recorder = Recorder(), transcriber = Transcriber(), cleaner = Cleaner()
+        @MainActor func session() -> Session {
+            Session(recorder: recorder, transcriber: transcriber, cleaner: cleaner, context: ContextSnapshot(), cleanupOn: false)
+        }
+        do {
+            let first = session()
+            try first.start()
+            try await Task.sleep(for: .milliseconds(1000))
+            let result = first.finish()  // key up
+            let second = session()
+            try second.start()           // key down, before anything else has had a turn
+            print("second dictation started")
+            let r = await result.value
+            let atFirst = recorder.count
+            try await Task.sleep(for: .milliseconds(700))
+            let kept = r.durationS > 0.6, going = recorder.count > atFirst
+            print(kept ? "ok  " : "FAIL", String(format: "first dictation kept its audio (%.2f s)", r.durationS))
+            print(going ? "ok  " : "FAIL", "second dictation is still recording")
+            second.cancel()
+            exit(kept && going ? 0 : 1)
+        } catch {
+            print("FAIL couldn't use the microphone:", error)
+            exit(2)
+        }
+    }
+    RunLoop.main.run()
+}
+
 // Checks the rules for stopping by itself on a few made-up moments:  MurmurBee --autostop-check
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--autostop-check" {
     let cases: [(String, AutoStop.State, Bool)] = [
@@ -401,6 +498,11 @@ if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--titles-check
     exit(0)
 }
 
+// Checks the MCP server against a made-up history:  MurmurBee --mcp-check
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--mcp-check" {
+    exit(MCPCheck.run() ? 0 : 1)
+}
+
 // Renders the windows to PNGs for review:  MurmurBee --snapshot <dir>
 if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--snapshot" {
     MainActor.assumeIsolated { Snapshots.render(to: URL(fileURLWithPath: CommandLine.arguments[2])) }
@@ -408,6 +510,15 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--snapshot" {
 }
 
 #endif
+
+// One MurmurBee at a time. Two copies (say a debug build and the installed app, or a copy still in Downloads) would
+// both offer to take notes, both record, and both write to the same history. If one is already running, bring it
+// forward and leave. The training helper is the same executable but never becomes a regular app, so it doesn't count.
+if let other = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+    .first(where: { $0.processIdentifier != getpid() && $0.activationPolicy == .regular }) {
+    other.activate()
+    exit(0)
+}
 
 // A regular app (Dock icon, main window) that also lives in the menu bar and keeps running when its window closes.
 let app = MurmurBeeApplication.shared

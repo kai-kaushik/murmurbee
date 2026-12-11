@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ObjCTry
 import Observation
 import os
 
@@ -36,7 +37,12 @@ final class MeetingController {
 
     @ObservationIgnored private let recorder = MeetingRecorder()
     @ObservationIgnored private let bar = MeetingBar()
+#if SPEAKER_PROBE
+    @ObservationIgnored private let probe = SpeakerProbe()
+#endif
     @ObservationIgnored private var started = Date()
+    @ObservationIgnored private var lastStateLine = 0
+    @ObservationIgnored private var tickFailures = 0
     @ObservationIgnored private var queue: [Int64] = []
     @ObservationIgnored private var working = false
     @ObservationIgnored private var saveTyped: Task<Void, Never>?
@@ -63,7 +69,13 @@ final class MeetingController {
         self.store = store
         bar.controller = self
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
+            MainActor.assumeIsolated {
+                // An Objective-C exception going through a Timer stops it for good, which froze the meeting clock at
+                // 0:00 on 10 Dec. The recorder no longer raises here, but whatever does is caught, so this keeps ticking.
+                guard let problem = MBTry({ self?.tick() }) else { return }
+                self?.tickFailures += 1
+                if (self?.tickFailures ?? 0) <= 3 { MeetingPipeline.log("the once-a-second check failed: \(problem)") }
+            }
         }
         Task {
             await reload()
@@ -109,11 +121,23 @@ final class MeetingController {
                 lastCallApp = now
             }
             callAudioMissing = callApp && recorder.callHeard == nil && elapsed > 30
+#if SPEAKER_PROBE
+            probe.tick(elapsed: elapsed, call: recorder.callHeard.map { now.timeIntervalSince($0) < 1 } ?? false,
+                       mic: recorder.micHeard.map { now.timeIntervalSince($0) < 1 } ?? false,
+                       target: SpeakerProbe.target(for: apps.map(\.bundle)))
+#endif
             let state = AutoStop.State(elapsed: elapsed, sawCallApp: callApp, sinceCallApp: now.timeIntervalSince(lastCallApp),
                                        sinceCallSound: now.timeIntervalSince(recorder.callHeard ?? started),
                                        sinceMicSound: now.timeIntervalSince(recorder.micHeard ?? started))
             if Int(elapsed) % 30 == 0 { Self.log.info("recording: \(state.description, privacy: .public)") }
+            // The system log doesn't keep info lines for long, so a stuck clock or a missed auto-stop left no trace.
+            // Every 5 minutes, and when it stops by itself, a line goes to meetings.log too.
+            if Int(elapsed) / 300 > lastStateLine, let id = currentID {
+                lastStateLine = Int(elapsed) / 300
+                MeetingPipeline.log("meeting \(id): \(state.description), call app now: \(apps.map(\.bundle).joined(separator: ", "))")
+            }
             if let reason = AutoStop.reason(state) {
+                if let id = currentID { MeetingPipeline.log("meeting \(id): stopping by itself: \(reason) (\(state.description))") }
                 Self.log.info("stopping by itself: \(reason, privacy: .public) (\(state.description, privacy: .public))")
                 stop()
             }
@@ -173,7 +197,7 @@ final class MeetingController {
             let title = app.map { $0.name.isEmpty ? "Call" : "Call on \($0.name)" } ?? "Meeting"
             let id = await store.addMeeting(title: title, date: now)
             do {
-                try recorder.start(in: Self.audioDir(id), device: AudioDevices.resolve(microphone()))
+                try await recorder.start(in: Self.audioDir(id), device: AudioDevices.resolve(microphone()))
             } catch {
                 recorder.stop()
                 await store.deleteMeeting(id)
@@ -183,6 +207,7 @@ final class MeetingController {
             }
             started = now
             elapsed = 0
+            lastStateLine = 0
             callApp = app != nil
             lastCallApp = now
             callAudioMissing = false
@@ -190,12 +215,18 @@ final class MeetingController {
             selectedID = id
             await reload()
             setPhase(.recording)
+#if SPEAKER_PROBE
+            probe.start(to: SpeakerProbe.file(id), meeting: id)
+#endif
         }
     }
 
     func stop() {
         guard phase == .recording, let id = currentID else { return }
         recorder.stop()
+#if SPEAKER_PROBE
+        probe.stop()
+#endif
         let duration = Date().timeIntervalSince(started)
         MeetingPipeline.log("meeting \(id): recorded \(Int(duration)) s; mic restarted \(recorder.micRestarts) times, call audio \(recorder.callRestarts)")
         currentID = nil
@@ -214,6 +245,10 @@ final class MeetingController {
     func stopForQuit() {
         guard phase == .recording else { return }
         recorder.stop()
+#if SPEAKER_PROBE
+        probe.stop()
+        probe.drain()
+#endif
     }
 
     func setTyped(_ text: String, id: Int64) {
@@ -256,6 +291,9 @@ final class MeetingController {
         guard id != currentID else { return }
         queue.removeAll { $0 == id }
         try? FileManager.default.removeItem(at: Self.audioDir(id))
+#if SPEAKER_PROBE
+        try? FileManager.default.removeItem(at: SpeakerProbe.file(id))
+#endif
         meetings.removeAll { $0.id == id }
         if selectedID == id { selectedID = meetings.first?.id }
         Task { await store?.deleteMeeting(id) }

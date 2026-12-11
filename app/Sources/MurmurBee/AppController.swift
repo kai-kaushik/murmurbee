@@ -262,13 +262,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func finish() {
         guard let s = session else { return }
-        session = nil
         let released = Date()
         pill.show(.finishing)
         Sounds.play(.stop)
+        let result = s.finish()  // the mic is off from here, so another dictation can start
+        session = nil
         Task {
             defer { PersonalTrainer.setPaused(false); Dictation.active.set(false) }
-            let r = await s.finish()
+            let r = await result.value
             guard !r.cleaned.isEmpty else { pill.flash("No speech heard"); return }
             pill.show(.idle)
             let ctx = context

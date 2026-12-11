@@ -29,47 +29,69 @@ final class Recorder: Sendable {
     func start(device: AudioDeviceID? = nil) throws {
         buffer.samples.withLock { $0.removeAll(keepingCapacity: true) }
         try engine.withLock { engine in
-            let input = engine.inputNode
-            if var id = device ?? AudioDevices.systemDefaultInput(), let unit = input.audioUnit {
-                AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                     &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+            do {
+                try ObjCException.catching { try run(engine, device: device) }
+            } catch let error as NSError where error.domain == ObjCException.domain {
+                // AVAudioEngine raised (a format that no longer matches the device, a tap left on the bus). Uncaught,
+                // that ends the app or leaves it half set up; this dictation fails and the next one gets a new engine.
+                NSLog("MurmurBee: microphone failed to start: \(error.localizedDescription)")
+                _ = try? ObjCException.catching { engine.inputNode.removeTap(onBus: 0); engine.stop() }
+                engine = AVAudioEngine()
+                throw error
             }
-            let inFormat = input.outputFormat(forBus: 0)
-            let outFormat = AVAudioFormat(
-                commonFormat: .pcmFormatFloat32, sampleRate: Self.sampleRate, channels: 1, interleaved: false)!
-            guard let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
-                throw NSError(domain: "Recorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "No audio converter"])
+        }
+    }
+
+    private func run(_ engine: AVAudioEngine, device: AudioDeviceID?) throws {
+        let input = engine.inputNode
+        if var id = device ?? AudioDevices.systemDefaultInput(), let unit = input.audioUnit {
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                 &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+        }
+        let inFormat = input.outputFormat(forBus: 0)
+        guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {  // no usable input right now; a tap would raise
+            throw NSError(domain: "Recorder", code: 2, userInfo: [NSLocalizedDescriptionKey: "No microphone format"])
+        }
+        let outFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: Self.sampleRate, channels: 1, interleaved: false)!
+        guard let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
+            throw NSError(domain: "Recorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "No audio converter"])
+        }
+        let ratio = Self.sampleRate / inFormat.sampleRate
+        input.removeTap(onBus: 0)  // installing a second one raises
+        input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [buf = self.buffer] buffer, _ in
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
+            guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return }
+            var fed = false
+            var error: NSError?
+            converter.convert(to: out, error: &error) { _, status in
+                if fed { status.pointee = .noDataNow; return nil }
+                fed = true
+                status.pointee = .haveData
+                return buffer
             }
-            let ratio = Self.sampleRate / inFormat.sampleRate
-            input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [buf = self.buffer] buffer, _ in
-                let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
-                guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return }
-                var fed = false
-                var error: NSError?
-                converter.convert(to: out, error: &error) { _, status in
-                    if fed { status.pointee = .noDataNow; return nil }
-                    fed = true
-                    status.pointee = .haveData
-                    return buffer
-                }
-                guard error == nil, let ch = out.floatChannelData?[0] else { return }
-                let chunk = Array(UnsafeBufferPointer(start: ch, count: Int(out.frameLength)))
-                var sum: Float = 0
-                for x in chunk { sum += x * x }
-                buf.level.store(sqrt(sum / Float(max(chunk.count, 1))), ordering: .relaxed)
-                buf.samples.withLock { s in
-                    if Double(s.count) < Self.maxSeconds * Self.sampleRate { s.append(contentsOf: chunk) }
-                }
+            guard error == nil, let ch = out.floatChannelData?[0] else { return }
+            let chunk = Array(UnsafeBufferPointer(start: ch, count: Int(out.frameLength)))
+            var sum: Float = 0
+            for x in chunk { sum += x * x }
+            buf.level.store(sqrt(sum / Float(max(chunk.count, 1))), ordering: .relaxed)
+            buf.samples.withLock { s in
+                if Double(s.count) < Self.maxSeconds * Self.sampleRate { s.append(contentsOf: chunk) }
             }
-            engine.prepare()
+        }
+        engine.prepare()
+        do {
             try engine.start()
+        } catch {
+            input.removeTap(onBus: 0)
+            engine.stop()
+            throw error
         }
     }
 
     func stop() {
         engine.withLock { engine in
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
+            _ = try? ObjCException.catching { engine.inputNode.removeTap(onBus: 0); engine.stop() }
         }
         buffer.level.store(0, ordering: .relaxed)
     }

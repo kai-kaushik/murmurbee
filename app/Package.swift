@@ -13,9 +13,12 @@ let package = Package(
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0"),
     ],
     targets: [
+        // Catches Objective-C exceptions, which Swift can't (MeetingRecorder's AVAudioEngine calls).
+        .target(name: "ObjCTry"),
         .executableTarget(
             name: "MurmurBee",
             dependencies: [
+                "ObjCTry",
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "MLXLLM", package: "mlx-swift-lm"),
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),

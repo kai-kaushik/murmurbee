@@ -394,6 +394,18 @@ struct PrivacyTab: View {
                         Toggle("Share anonymous word counts", isOn: $settings.shareTotals).settingsToggle()
                     }
                 }
+                SettingsSection(title: "Connect an assistant") {
+                    SettingsRow(title: "Let assistants read my meetings and dictations",
+                                detail: "Claude, Codex and others can look up your meetings, notes, action items and what you’ve dictated, never the text around it. Whatever an assistant reads is sent to the company that runs it. MurmurBee itself still sends nothing.",
+                                divider: false) {
+                        Toggle("Let assistants read my meetings and dictations", isOn: $settings.assistantsCanRead).settingsToggle()
+                    }
+                    if settings.assistantsCanRead {
+                        copyRow("Claude Code", detail: "Run in Terminal.", text: "claude mcp add murmurbee -- \(mcpCommand)")
+                        copyRow("Codex", detail: "Run in Terminal.", text: "codex mcp add murmurbee -- \(mcpCommand)")
+                        copyRow("Claude Desktop, Cursor and others", detail: "Paste into the app’s MCP settings.", text: mcpJSON)
+                    }
+                }
                 SettingsSection(title: "Your data") {
                     SettingsRow(title: "Import from Wispr Flow", detail: wisprDetail, divider: false) {
                         Button(importer.running ? "Importing…" : "Import") { importer.start() }
@@ -414,6 +426,30 @@ struct PrivacyTab: View {
             Button("Delete History", role: .destructive, action: deleteHistory)
         } message: {
             Text("This removes every saved dictation and captured edit from this Mac. Your dictionary is kept.")
+        }
+    }
+
+    // MARK: Connect an assistant
+
+    @State private var copied: String?
+
+    /// This app's own executable, so the command works wherever MurmurBee is installed.
+    private var executable: String { Bundle.main.executablePath ?? "/Applications/MurmurBee.app/Contents/MacOS/MurmurBee" }
+    private var mcpCommand: String { "\"\(executable)\" --mcp" }
+    private var mcpJSON: String {
+        let path = executable.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        return "{\n  \"mcpServers\": {\n    \"murmurbee\": {\n      \"command\": \"\(path)\",\n      \"args\": [\"--mcp\"]\n    }\n  }\n}"
+    }
+
+    private func copyRow(_ title: String, detail: String, text: String) -> some View {
+        SettingsRow(title: title, detail: detail) {
+            Button(copied == title ? "Copied" : "Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                copied = title
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { if copied == title { copied = nil } }
+            }
+            .help(text)
         }
     }
 }

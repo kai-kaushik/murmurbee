@@ -81,8 +81,24 @@ final class MeetingRecorder: @unchecked Sendable {
         func close() { lock.lock(); file = nil; lock.unlock() }
     }
 
-    private var mic: Track?
-    private var call: Track?
+    /// All device work (starting, restarting and stopping both channels, and the once-a-second check) runs on this
+    /// queue, never on the main thread, so a device that hangs or an AVAudioEngine call that raises can only hold up
+    /// its own channel, never the meeting clock or the Stop button. The properties below `shared` belong to it.
+    private let work = DispatchQueue(label: "murmurbee.recorder", qos: .userInitiated)
+
+    /// What other threads read, under `lock`.
+    private struct Shared {
+        var mic: Track?, call: Track?
+        var micRestarts = 0, callRestarts = 0
+        var checkQueued = false
+        var busy: (what: String, since: Date, warned: Bool)?
+        var notes = 0
+    }
+    private let lock = NSLock()
+    private var shared = Shared()
+    private func with<T>(_ change: (inout Shared) -> T) -> T { lock.lock(); defer { lock.unlock() }; return change(&shared) }
+    private let log: @Sendable (String) -> Void
+
     private var engine: AVAudioEngine?
     private var micDevice: AudioDeviceID?
     private var observer: NSObjectProtocol?
@@ -94,94 +110,144 @@ final class MeetingRecorder: @unchecked Sendable {
     private var micChecked = Date(), callChecked = Date()
     private var pinMic = true
     private var micRestartTimes: [Date] = []
-    /// How often each channel had to be started again during this recording (for the meeting log).
-    private(set) var micRestarts = 0, callRestarts = 0
+#if DEBUG
+    private var raiseOnNextRestart = false
+#endif
+
+    /// `log` gets one line per thing the devices did (restarts and why, anything slow or failed), for meetings.log.
+    init(log: @escaping @Sendable (String) -> Void = { MeetingPipeline.log("recording: " + $0) }) {
+        self.log = log
+    }
 
     /// When the call audio last had sound in it; nil until it first does. macOS gives silence, not an error,
     /// when System Audio Recording isn't allowed, so this is also how a missing permission shows up.
-    var callHeard: Date? { call?.heard }
+    var callHeard: Date? { with { $0.call }?.heard }
     /// When the mic last picked up sound at speaking level.
-    var micHeard: Date? { mic?.heard }
+    var micHeard: Date? { with { $0.mic }?.heard }
+    /// How often each channel had to be started again during this recording (for the meeting log).
+    var micRestarts: Int { with { $0.micRestarts } }
+    var callRestarts: Int { with { $0.callRestarts } }
 
-    /// `device` nil = system default input.
-    func start(in dir: URL, device: AudioDeviceID?) throws {
+    /// `device` nil = system default input. Returns once the mic is running (the call audio is optional).
+    func start(in dir: URL, device: AudioDeviceID?) async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let t0 = AVAudioTime.seconds(forHostTime: mach_absolute_time())
-        call = try Track(dir.appendingPathComponent("call.wav"), start: t0)
-        mic = try Track(dir.appendingPathComponent("mic.wav"), start: t0)
-        micDevice = device
-        micChecked = Date(); callChecked = Date()
-        pinMic = true; micRestartTimes = []; micRestarts = 0; callRestarts = 0
-        try startMic()
-        do { try startCall() } catch { NSLog("MurmurBee: call audio unavailable: \(error)") }  // the mic alone still gives notes
+        let call = try Track(dir.appendingPathComponent("call.wav"), start: t0)
+        let mic = try Track(dir.appendingPathComponent("mic.wav"), start: t0)
+        try await onWork("starting") { [self] in
+            with { $0 = Shared(mic: mic, call: call) }
+            micDevice = device
+            micChecked = Date(); callChecked = Date()
+            pinMic = true; micRestartTimes = []
+            try startMic()
+            do { try startCall() } catch { note("call audio unavailable: \(error.localizedDescription)") }  // the mic alone still gives notes
+        }
+    }
+
+    private func onWork(_ what: String, _ body: @escaping @Sendable () throws -> Void) async throws {
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            work.async { [self] in done.resume(with: Result { try timed(what, body) }) }
+        }
+    }
+
+    /// Runs device work, noting it if it took more than a second.
+    private func timed<T>(_ what: String, _ body: () throws -> T) rethrows -> T {
+        let began = Date()
+        with { $0.busy = (what, began, false) }
+        defer {
+            with { $0.busy = nil }
+            let took = Date().timeIntervalSince(began)
+            if took > 1 { note(String(format: "%@ took %.1f s", what, took)) }
+        }
+        return try body()
+    }
+
+    /// At most 40 lines a recording, so a device that keeps failing can't fill the log.
+    private func note(_ line: String) {
+        guard with({ $0.notes += 1; return $0.notes <= 40 }) else { return }
+        NSLog("MurmurBee: \(line)")
+        log(line)
     }
 
     /// One engine for the whole recording. A new engine per restart starts on the system's default route and has to
     /// be moved to the wanted device again, and moving it is itself a configuration change, which stops the engine
     /// and asks for another restart: on 2 Dec that went round 891 times in a 4.5-minute recording and the mic file
-    /// stayed empty.
+    /// stayed empty. (A fresh engine is only made after one raised an exception, as it may be left half set up.)
     private func startMic() throws {
         let engine = AVAudioEngine()
         self.engine = engine
         // Plugging in a headset or changing the default input stops the engine; pick the mic up again.
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
-                                                          queue: .main) { [weak self] _ in self?.restartMic() }
+                                                          queue: nil) { [weak self] _ in
+            guard let self else { return }
+            work.async { self.timed("restarting the mic") { self.restartMic("device changed") } }
+        }
         try runMic(engine)
     }
 
     /// Starts, or starts again, the engine it is given. The device is only set when the engine isn't on it already,
     /// and never for the system default, which the engine follows by itself.
     private func runMic(_ engine: AVAudioEngine) throws {
-        let input = engine.inputNode
-        input.removeTap(onBus: 0)
-        engine.stop()
-        if pinMic, var want = micDevice, want != AudioDevices.systemDefaultInput(), let unit = input.audioUnit {
-            var current = AudioDeviceID(0)
-            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-            AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &current, &size)
-            if current != want {
-                AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                     &want, UInt32(MemoryLayout<AudioDeviceID>.size))
+        let track = with { $0.mic }
+        var keepTap = false
+#if DEBUG
+        keepTap = raiseOnNextRestart  // a second tap on the bus raises, as on 10 Dec
+        raiseOnNextRestart = false
+#endif
+        try ObjCException.catching {
+            let input = engine.inputNode
+            if !keepTap { input.removeTap(onBus: 0) }
+            engine.stop()
+            if pinMic, var want = micDevice, want != AudioDevices.systemDefaultInput(), let unit = input.audioUnit {
+                var current = AudioDeviceID(0)
+                var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+                AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &current, &size)
+                if current != want {
+                    AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                         &want, UInt32(MemoryLayout<AudioDeviceID>.size))
+                }
             }
+            let format = input.outputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0 else {  // no usable input right now; a tap would raise
+                throw NSError(domain: "MeetingRecorder", code: -2, userInfo: [NSLocalizedDescriptionKey: "no microphone format"])
+            }
+            input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, time in
+                track?.write(buffer, hostTime: time.isHostTimeValid ? time.hostTime : 0)
+            }
+            engine.prepare()
+            try engine.start()
         }
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {  // no usable input right now; a tap would raise
-            throw NSError(domain: "MeetingRecorder", code: -2, userInfo: [NSLocalizedDescriptionKey: "no microphone format"])
-        }
-        let track = mic
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { buffer, time in
-            track?.write(buffer, hostTime: time.isHostTimeValid ? time.hostTime : 0)
-        }
-        engine.prepare()
-        try engine.start()
     }
 
     private func stopMic() {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
+        if let engine { _ = try? ObjCException.catching { engine.inputNode.removeTap(onBus: 0); engine.stop() } }
         engine = nil
     }
 
-    /// After a device change, or when `followOutput` sees no audio arriving. Never more than 5 times in 10 s: if a
-    /// chosen device keeps upsetting the engine it is given up for the system default, which is better than no mic.
-    private func restartMic() {
-        guard mic != nil else { return }
+    /// After a device change, or when `check` sees no audio arriving. Never more than 5 times in 10 s: if a chosen
+    /// device keeps upsetting the engine it is given up for the system default, which is better than no mic.
+    private func restartMic(_ reason: String) {
+        guard with({ $0.mic }) != nil else { return }
         let now = Date()
         micChecked = now
         micRestartTimes = micRestartTimes.filter { now.timeIntervalSince($0) < 10 } + [now]
         if micRestartTimes.count > 5 {
-            guard pinMic, micDevice != nil else { return }  // `followOutput` tries again in a few seconds
-            NSLog("MurmurBee: the chosen microphone keeps restarting; using the default input")
+            guard pinMic, micDevice != nil else { return }  // `check` tries again in a few seconds
+            note("the chosen microphone keeps restarting; using the default input")
             pinMic = false
             micRestartTimes = []
             stopMic()
         }
-        micRestarts += 1
+        let n = with { $0.micRestarts += 1; return $0.micRestarts }
+        note("mic restarted (\(reason)), \(n) so far")
         do {
             if let engine { try runMic(engine) } else { try startMic() }
-        } catch { NSLog("MurmurBee: microphone lost: \(error)") }
+        } catch {
+            note("microphone lost: \(error.localizedDescription)")
+            if (error as NSError).domain == ObjCException.domain { stopMic() }  // a fresh engine next time
+        }
     }
 
     private static func check(_ status: OSStatus, _ what: String) throws {
@@ -232,7 +298,7 @@ final class MeetingRecorder: @unchecked Sendable {
         ]
         try Self.check(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID), "create aggregate device")
 
-        let track = call
+        let track = with { $0.call }
         let queue = DispatchQueue(label: "murmurbee.call-tap", qos: .userInteractive)
         try Self.check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) { _, input, inputTime, _, _ in
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: input, deallocator: nil) else { return }
@@ -253,35 +319,71 @@ final class MeetingRecorder: @unchecked Sendable {
         tapID = AudioObjectID(kAudioObjectUnknown)
     }
 
-    /// Once a second while recording. The tap follows one output device, so a change (headphones, a monitor
-    /// unplugged) needs a new one, and so does the same device changing its format (a Bluetooth headset going in or
-    /// out of call mode), or the tap's audio would be read at the wrong rate. A channel whose audio has stopped
-    /// arriving for 3 s is started again too: without that, one failed restart left the rest of the call without it.
+    /// Once a second while recording, from the main thread; the check itself runs on `work`. If the last one hasn't
+    /// finished, this one is skipped, and a check stuck for over 10 s is noted once.
     func followOutput() {
-        let now = Date()
-        if let mic, now.timeIntervalSince(max(mic.written ?? .distantPast, micChecked)) > 3 { restartMic() }
-        guard let call else { return }
-        var restart = (try? Self.defaultOutput()).map { $0 != output } ?? false
-        if !restart, tapID != kAudioObjectUnknown,
-           let asbd = try? Self.property(tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription()) {
-            restart = asbd.mSampleRate != tapRate || asbd.mChannelsPerFrame != tapChannels
+        let (queued, stuck) = with { s -> (Bool, String?) in
+            let queued = s.checkQueued
+            s.checkQueued = true
+            guard let busy = s.busy, !busy.warned, Date().timeIntervalSince(busy.since) > 10 else { return (queued, nil) }
+            s.busy?.warned = true
+            return (queued, busy.what)
         }
-        if !restart, now.timeIntervalSince(max(call.written ?? .distantPast, callChecked)) > 3 { restart = true }
-        guard restart else { return }
-        callChecked = now
-        callRestarts += 1
-        stopCall()
-        do { try startCall() } catch { NSLog("MurmurBee: call audio lost: \(error)") }
+        if let stuck { note("\(stuck) has not come back after 10 s") }
+        guard !queued else { return }
+        work.async { [self] in
+            timed("checking the devices") { check() }
+            with { $0.checkQueued = false }
+        }
     }
 
-    func stop() {
-        stopMic()
+    /// The tap follows one output device, so a change (headphones, a monitor unplugged) needs a new one, and so does
+    /// the same device changing its format (a Bluetooth headset going in or out of call mode), or the tap's audio
+    /// would be read at the wrong rate. A channel whose audio has stopped arriving for 3 s is started again too:
+    /// without that, one failed restart left the rest of the call without it.
+    private func check() {
+        let now = Date()
+        let (mic, call) = with { ($0.mic, $0.call) }
+        if let mic, now.timeIntervalSince(max(mic.written ?? .distantPast, micChecked)) > 3 { restartMic("no audio for 3 s") }
+        guard let call else { return }
+        var reason: String?
+        if let current = try? Self.defaultOutput(), current != output {
+            reason = "output device changed"
+        } else if tapID != kAudioObjectUnknown,
+                  let asbd = try? Self.property(tapID, kAudioTapPropertyFormat, AudioStreamBasicDescription()),
+                  asbd.mSampleRate != tapRate || asbd.mChannelsPerFrame != tapChannels {
+            reason = "output format changed"
+        } else if now.timeIntervalSince(max(call.written ?? .distantPast, callChecked)) > 3 {
+            reason = "no audio for 3 s"
+        }
+        guard let reason else { return }
+        callChecked = now
+        let n = with { $0.callRestarts += 1; return $0.callRestarts }
+        note("call audio restarted (\(reason)), \(n) so far")
         stopCall()
+        do { try startCall() } catch { note("call audio lost: \(error.localizedDescription)") }
+    }
+
+    /// Closes both files at once, which finalises them whatever the devices are doing, then lets the devices go.
+    func stop() {
+        let (mic, call) = with { s in
+            defer { s.mic = nil; s.call = nil }
+            return (s.mic, s.call)
+        }
         mic?.close()
         call?.close()
-        mic = nil
-        call = nil
+        work.async { [self] in timed("stopping") { stopMic(); stopCall() } }
     }
+
+#if DEBUG
+    /// For --recorder-fault-test: the next mic restart leaves the old tap on the bus, so AVAudioEngine raises.
+    func raiseOnRestartForTest() {
+        work.async { [self] in
+            raiseOnNextRestart = true
+            timed("restarting the mic") { restartMic("test") }
+        }
+    }
+#endif
 }
 
 /// Who else is using a microphone right now, which is how a call shows up whatever app or website it's in.
@@ -301,7 +403,7 @@ enum CallDetector {
     // MARK: Is it a call?
 
     /// Apps whose use of the mic is a call. Matched as bundle-id prefixes.
-    private static let callApps = [
+    static let callApps = [
         "us.zoom.xos", "com.microsoft.teams", "com.tinyspeck.slackmacgap", "com.apple.FaceTime", "com.apple.avconferenced",
         "com.cisco.webexmeetingsapp", "Cisco-Systems.Spark", "com.webex.meetingmanager", "com.hnc.Discord",
         "net.whatsapp.WhatsApp", "ru.keepcoder.Telegram", "org.whispersystems.signal-desktop", "com.skype.skype",
@@ -310,7 +412,7 @@ enum CallDetector {
     ]
 
     /// Browsers: (prefix of the process holding the mic, prefix of the app whose windows to read).
-    private static let browsers = [
+    static let browsers = [
         ("com.google.Chrome", "com.google.Chrome"), ("com.apple.WebKit", "com.apple.Safari"),
         ("com.apple.Safari", "com.apple.Safari"), ("company.thebrowser.", "company.thebrowser."),
         ("com.microsoft.edgemac", "com.microsoft.edgemac"), ("com.brave.Browser", "com.brave.Browser"),

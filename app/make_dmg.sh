@@ -8,6 +8,10 @@ cd "${0:A:h}"
 
 APP="${MB_APP:-build.noindex/MurmurBee.app}"
 [[ -d "$APP" ]] || { echo "Run ./build.sh first"; exit 1; }
+# The speaker probe (build_probe.sh) reads other apps' windows: it must never be in a release.
+if strings - "$APP/Contents/MacOS/MurmurBee" | grep -c 'com.murmurbee.speaker-probe' >/dev/null; then
+  echo "$APP has the speaker probe in it. Run ./build.sh again."; exit 1
+fi
 VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Contents/Info.plist")
 DMG="${APP:h}/MurmurBee-$VERSION.dmg"
 

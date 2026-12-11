@@ -51,6 +51,11 @@ final class Settings {
         didSet { d.set(offerMeetingNotes, forKey: "offerMeetingNotes") }
     }
 
+    /// Whether `MurmurBee --mcp` answers assistants the user has connected (MCPServer reads the same key).
+    var assistantsCanRead: Bool {
+        didSet { d.set(assistantsCanRead, forKey: "assistantsCanRead") }
+    }
+
     var onboarded: Bool {
         didSet { d.set(onboarded, forKey: "onboarded") }
     }
@@ -74,6 +79,9 @@ final class Settings {
 
     /// On by default: the first launch of the installed app adds it to login items, once. Turning it off sticks.
     func defaultLaunchAtLogin() {
+#if DEBUG
+        return  // a debug build must never replace the installed app as the login item
+#endif
         guard !d.bool(forKey: "launchAtLoginDefaulted"), Bundle.main.bundleURL.pathExtension == "app" else { return }
         d.set(true, forKey: "launchAtLoginDefaulted")
         if SMAppService.mainApp.status != .enabled { launchAtLogin = true }
@@ -99,6 +107,7 @@ final class Settings {
         signName = d.string(forKey: "signName") ?? ""
         microphone = d.string(forKey: "microphone") ?? "auto"
         offerMeetingNotes = d.object(forKey: "offerMeetingNotes") as? Bool ?? true
+        assistantsCanRead = d.object(forKey: "assistantsCanRead") as? Bool ?? true
         accurateNotes = d.bool(forKey: "accurateNotes")
         notesModelAsked = d.bool(forKey: "notesModelAsked")
         onboarded = d.bool(forKey: "onboarded")
