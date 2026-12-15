@@ -892,6 +892,44 @@ real call.
     A second copy of MurmurBee (a debug build without the probe) was running at the same time; it recorded meeting 9
     a second earlier and meeting 11 (a Slack huddle), so there is no probe data for Slack yet. The app now refuses to
     run twice.
+- **More calls (13–15 Dec):** WhatsApp one-on-one (14), Slack huddle with three others (15), Meet with four to six
+  others (16), two Meet one-on-ones (17, 18).
+  - *WhatsApp:* the other person is in a cell with the id `CallUI_ParticipantAudioCell`, in 100% of looks, and its
+    label becomes "<name> is speaking" while they talk: an explicit turn marker, the only one seen so far.
+  - *Slack:* each person in the huddle grid has a cell labelled "View <name>'s profile" inside `p-huddle_*`
+    containers. Nothing in the huddle followed the voices (prediction 3: names yes, turns no).
+  - *Meet:* besides the name text, each tile has "More options for <name>" and "Pin <name> to your main screen".
+    The tile class that followed voices on call 10 reached only 0.37 on call 16, under the 0.5 bar.
+  - *Not people:* your own tile, note-taking bots ("Fireflies.ai Notetaker …", a Claude notes extension), a shared
+    screen ("<name>'s presentation"), and Meet buttons ("Presentation", "Reframe", "Pen") that a capitalised-word
+    rule takes for names.
+  - *Cost under memory pressure:* on call 18 the Mac's swap was full and a look at Meet took 3.4 s at the median
+    (95th percentile 12 s); 84 of 96 looks found nothing.
+- **Replay of the rule chosen for the app** (only the labels above, then leave out you, bots and screens, then keep
+  names seen in at least a quarter of the looks that found any): call 14 gives the one other person, call 17 the one
+  other person, call 18 nobody (Chrome unreadable), calls 10, 15 and 16 the right people with no button or bot among
+  them. Two faults found by the replay and fixed before building: "<name>'s presentation" counted as a person, and
+  two Slack rows whose labels ran together gave a made-up name.
+- **Conclusion and what shipped (0.1.16):** names pass the bar; turns don't, outside WhatsApp.
+  - The app reads only those labels, every 5 s during a recording (`CallPeople`), and keeps only the names, with
+    the meeting. Nothing else from the window is kept, and nothing about it goes to meetings.log.
+  - With one other voice in the transcript and exactly one other person seen, that person's name replaces
+    "Speaker 2". Otherwise nothing is filled in, and renaming a speaker offers the people seen as one-click choices.
+    (First built as a macOS alert, which shows at most three buttons: two names and no Cancel. Caught before the
+    release by listing the alert's real buttons, and replaced with a sheet.)
+  - The names are also given to the notes model as spellings.
+  - Not covered: Zoom, Teams and FaceTime (no calls recorded yet), Meet in a language other than English (the
+    labels are English), a call whose window is hidden or minimised for most of it, and a meeting stopped by quitting
+    the app (its names are lost).
+- **Meeting 19 (15 Dec, Meet, 20 min), recorded before this was installed:** again no names. Chrome's windows were
+  found, but finding them used up the whole look, so the page itself was never read; call 18 was the same. The app
+  now keeps the call page once found (and checks it is still a call page) instead of searching for it every look, and
+  reading has its own second. This fix has not been tried on a real call yet.
+- **Notes under memory pressure (meetings 18 and 19):** with swap full, the accurate model (15.3 GB of weights, 20 GB
+  peak, M12) took about 19.5 min to write meeting 18's notes. The app now counts memory that can be had at once (free,
+  purgeable and file-cache pages) and uses the standard model when that is under the weights plus 4 GB. Meeting 19
+  started with 8.3 GB against 19.4 GB needed, and the standard model took 123 s. These are two different meetings, so
+  that isn't a like-for-like speed comparison, and the two sets of notes weren't compared for quality.
 
 ### M16: the meeting clock that stayed at 0:00, and a meeting lost to the speaker step (10–12 Dec)
 

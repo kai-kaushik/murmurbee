@@ -87,6 +87,29 @@ enum ModelStore {
 
     static var canRunAccurateNotes: Bool { ProcessInfo.processInfo.physicalMemory >= 32 << 30 }
 
+    /// What the accurate notes model needs to load without pushing other apps into swap: its weights plus the rest of
+    /// the 20 GB peak measured in the app in M12.
+    static var accurateNotesMemory: Int64 { accurateNotes.bytes + 4_000_000_000 }
+
+    /// Memory that can be had without compressing or swapping out anything in use: free pages, plus file cache and
+    /// purgeable pages, which macOS drops straight away. The system's memory pressure figure isn't usable for this:
+    /// on 15 Dec it read 26% free while all 32 GB of swap were in use and the accurate notes took over 10 minutes.
+    static var availableMemory: Int64 {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride)
+        let result = withUnsafeMutablePointer(to: &stats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return .max }
+        // free_count already includes speculative pages.
+        let pages = Int64(stats.free_count) + Int64(stats.purgeable_count) + Int64(stats.external_page_count)
+        return pages * Int64(sysconf(_SC_PAGESIZE))
+    }
+
+    static func gigabytes(_ bytes: Int64) -> String { String(format: "%.1f GB", Double(bytes) / 1e9) }
+
     /// The installed notes model of the size asked for, or nil if it isn't installed. The standard one is whichever
     /// other model ranks highest, so a model installed by hand for testing counts too.
     static func installedNotes(accurate: Bool) -> URL? {

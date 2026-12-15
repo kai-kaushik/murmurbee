@@ -27,7 +27,7 @@ enum SpeakerProbeTest {
 
         // Which windows and pages it may read.
         check("Zoom meeting window is read", SpeakerProbe.scope(window: "Zoom Meeting", family: "us.zoom.xos") == .all)
-        check("Slack huddle window is read", SpeakerProbe.scope(window: "Huddle: Shaq", family: "com.tinyspeck.slackmacgap") == .all)
+        check("Slack huddle window is read", SpeakerProbe.scope(window: "Huddle: Robin", family: "com.tinyspeck.slackmacgap") == .all)
         check("Slack main window only in part", SpeakerProbe.scope(window: "general - Slack", family: "com.tinyspeck.slackmacgap") == .callParts)
         check("Meet page is read", SpeakerProbe.scope(host: "meet.google.com") == .all)
         check("Teams page only in part", SpeakerProbe.scope(host: "teams.microsoft.com") == .callParts)
@@ -44,7 +44,7 @@ enum SpeakerProbeTest {
         window.title = "Zoom Meeting"
         let root = Part(frame: window.contentLayoutRect)
         window.contentView = root
-        let shaq = part("Shaq", "participant-1", in: root)
+        let robin = part("Robin", "participant-1", in: root)
         _ = part("Dana", "participant-2", in: root)
         let chat = part("Chat messages", "panel", in: root)
         _ = part("secret plan", "m1", in: chat)
@@ -61,12 +61,12 @@ enum SpeakerProbeTest {
         RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         let all = read(.all), labels = all.map(\.label)
         print("     \(all.count) parts: \(labels.filter { !$0.isEmpty }.sorted())")
-        check("finds the people", labels.contains("Shaq") && labels.contains("Dana"))
+        check("finds the people", labels.contains("Robin") && labels.contains("Dana"))
         check("leaves out the chat panel", !labels.contains("secret plan") && !labels.contains("Chat messages"))
         check("leaves out what was typed", !labels.contains("typed secret"))
         check("leaves out long text", labels.contains("(149 characters)") && !labels.contains { $0.hasPrefix("long") })
         let parts = read(.callParts).map(\.label)
-        check("in part: people only", parts.contains("Shaq") && !parts.contains("Search"))
+        check("in part: people only", parts.contains("Robin") && !parts.contains("Search"))
 
         // The file: only changes after the first look, private to you.
         // (The app itself isn't a target, so this writes looks by hand through a target that matches this process.)
@@ -76,7 +76,7 @@ enum SpeakerProbeTest {
         let me = SpeakerProbe.Target(family: Bundle.main.bundleIdentifier ?? "?", browser: false)
         for i in 0..<12 {
             let speaking = i % 4 >= 2
-            shaq.label = speaking ? "Shaq, speaking" : "Shaq"
+            robin.label = speaking ? "Robin, speaking" : "Robin"
             probe.tick(elapsed: Double(i), call: speaking, mic: !speaking, target: me)
             RunLoop.main.run(until: Date().addingTimeInterval(1))
         }
@@ -86,7 +86,7 @@ enum SpeakerProbeTest {
         let looks = text.split(separator: "\n").filter { $0.contains("\"e\":\"look\"") }
         check("wrote a line a look (\(looks.count) of 12)", looks.count >= 8)
         check("only the changes after the first", looks.filter { $0.contains("\"full\"") }.count <= 2)
-        check("caught the speaking label", text.contains("Shaq, speaking"))
+        check("caught the speaking label", text.contains("Robin, speaking"))
         check("nothing private in the file", !text.contains("secret"))
         let mode = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? Int
         check("file readable by you only", mode == 0o600)

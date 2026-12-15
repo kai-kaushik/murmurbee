@@ -10,11 +10,8 @@ import AppKit
 import ApplicationServices
 
 final class SpeakerProbe: @unchecked Sendable {
-    /// The app a call is in, as far as its windows go.
-    struct Target: Equatable, Sendable {
-        var family: String   // prefix of the bundle id whose windows to read
-        var browser: Bool
-    }
+    typealias Target = CallWindow.Target
+    typealias Scope = CallWindow.Scope
 
     /// One thing in the window. Only what could identify a person or show that they're speaking.
     struct Node: Equatable {
@@ -22,10 +19,6 @@ final class SpeakerProbe: @unchecked Sendable {
         var isBare: Bool { label.isEmpty && id.isEmpty && classes.isEmpty && (role == "AXGroup" || role == "AXUnknown" || role.isEmpty) }
         var json: [String] { [role, label, id, classes, size] }
     }
-
-    /// How much of a window to read. Chat apps keep messages in the same window as a call, so there only the parts
-    /// that look like the call are read.
-    enum Scope: String { case all, callParts, none }
 
     static let maxLabel = 60, maxNodes = 4000, maxSeconds = 1.5, maxFile = 30_000_000
     static var directory: URL { Store.directory.appendingPathComponent("speaker-probe") }
@@ -118,20 +111,20 @@ final class SpeakerProbe: @unchecked Sendable {
             let ax = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(ax, 0.5)
             apps.append((app.processIdentifier, ax))
-            for (i, window) in Self.elements(ax, kAXWindowsAttribute).enumerated() {
-                let title = Self.string(window, kAXTitleAttribute)
+            for (i, window) in CallWindow.elements(ax, kAXWindowsAttribute).enumerated() {
+                let title = CallWindow.string(window, kAXTitleAttribute)
                 let key = "\(app.processIdentifier)w\(i)"
                 if target.browser {
                     // Only a page on a calling service is read; every other tab and the browser itself are left alone.
-                    for (j, page) in Self.webAreas(window, deadline: walk.deadline).enumerated() {
-                        let host = Self.host(page)
-                        let scope = Self.scope(host: host)
+                    for (j, page) in CallWindow.webAreas(window, deadline: walk.deadline).enumerated() {
+                        let host = CallWindow.host(page)
+                        let scope = CallWindow.scope(host: host)
                         guard scope != .none else { continue }
                         windows.append(["k": "\(key)p\(j)", "scope": scope.rawValue, "host": host, "title": String(title.prefix(Self.maxLabel))])
                         walk.read(page, path: "\(key)p\(j)", scope: scope)
                     }
                 } else {
-                    let scope = Self.scope(window: title, family: target.family)
+                    let scope = CallWindow.scope(window: title, family: target.family)
                     guard scope != .none else { continue }
                     windows.append(["k": key, "scope": scope.rawValue, "title": String(title.prefix(Self.maxLabel))])
                     walk.read(window, path: key, scope: scope)
@@ -169,7 +162,7 @@ final class SpeakerProbe: @unchecked Sendable {
         for app in apps where !tried.contains(app.pid) {
             tried.insert(app.pid)
             for attribute in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
-                if (Self.copy(app.ax, attribute) as? Bool) == true { continue }  // already on, so not ours to turn off
+                if (CallWindow.copy(app.ax, attribute) as? Bool) == true { continue }  // already on, so not ours to turn off
                 let r = AXUIElementSetAttributeValue(app.ax, attribute as CFString, kCFBooleanTrue)
                 write(["e": "wake", "t": elapsed, "attribute": attribute, "result": r.rawValue])
                 if r == .success { switchedOn.append((app.ax, attribute)) }
@@ -180,36 +173,9 @@ final class SpeakerProbe: @unchecked Sendable {
 
     // MARK: What may be read
 
-    /// Which windows belong to the call in the app using the mic, nil when it isn't an app calls happen in.
-    static func target(for bundles: [String]) -> Target? {
-        for bundle in bundles {
-            if let family = CallDetector.browsers.first(where: { bundle.hasPrefix($0.0) })?.1 { return Target(family: family, browser: true) }
-            if bundle == "com.apple.avconferenced" { return Target(family: "com.apple.FaceTime", browser: false) }
-            if let family = CallDetector.callApps.first(where: bundle.hasPrefix) { return Target(family: family, browser: false) }
-        }
-        return nil
-    }
-
-    static func scope(window title: String, family: String) -> Scope {
-        let t = title.lowercased()
-        if family.hasPrefix("us.zoom") {
-            return t.isEmpty || ["meeting", "webinar", "participants"].contains(where: t.contains) ? .all : .callParts
-        }
-        if family.hasPrefix("com.apple.FaceTime") { return .all }
-        if t.contains("huddle") || t.hasPrefix("meeting") || t.hasPrefix("call ") { return .all }
-        return .callParts
-    }
-
-    static func scope(host: String) -> Scope {
-        func on(_ domains: String...) -> Bool { domains.contains { host == $0 || host.hasSuffix("." + $0) } }
-        if on("meet.google.com", "zoom.us", "webex.com", "whereby.com", "meet.jit.si") { return .all }
-        if on("app.slack.com", "teams.microsoft.com", "teams.live.com", "teams.cloud.microsoft", "discord.com") { return .callParts }
-        return .none
-    }
-
-    private static let callWords = ["huddle", "participant", "roster", "speaking", "speaker", "voice", "calling", "call-", "call_", "meeting", "stage", "tile"]
-    /// Panels that hold what people wrote, not who they are. Nothing inside is read.
-    private static let privateWords = ["chat", "message", "compose", "caption", "transcript"]
+    static func target(for bundles: [String]) -> Target? { CallWindow.target(for: bundles) }
+    static func scope(window title: String, family: String) -> Scope { CallWindow.scope(window: title, family: family) }
+    static func scope(host: String) -> Scope { CallWindow.scope(host: host) }
 
     // MARK: Walking a window
 
@@ -231,8 +197,8 @@ final class SpeakerProbe: @unchecked Sendable {
             let (node, children, named) = SpeakerProbe.describe(e)
             // A web page's own id and classes decide, not its words: a message that says "call me" isn't the call.
             let hints = (node.id + " " + node.classes + " " + named).lowercased()
-            if depth > 0, let word = SpeakerProbe.privateWords.first(where: hints.contains) { skipped[word, default: 0] += 1; return }
-            let reading = reading || (partsOnly && SpeakerProbe.callWords.contains(where: hints.contains))
+            if depth > 0, let word = CallWindow.privateWords.first(where: hints.contains) { skipped[word, default: 0] += 1; return }
+            let reading = reading || (partsOnly && CallWindow.callWords.contains(where: hints.contains))
             if reading, !node.isBare { nodes[path] = node }
             for (i, child) in children.enumerated() {
                 step(child, path: "\(path).\(i)", depth: depth + 1, reading: reading, partsOnly: partsOnly)
@@ -270,29 +236,5 @@ final class SpeakerProbe: @unchecked Sendable {
         return (n, children, container ? n.label : "")
     }
 
-    private static func copy(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
-        var v: CFTypeRef?
-        return AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success ? v : nil
-    }
-    private static func string(_ e: AXUIElement, _ name: String) -> String { copy(e, name) as? String ?? "" }
-    private static func elements(_ e: AXUIElement, _ name: String) -> [AXUIElement] { copy(e, name) as? [AXUIElement] ?? [] }
-
-    private static func host(_ page: AXUIElement) -> String {
-        let v = copy(page, "AXURL")
-        return ((v as? URL) ?? (v as? String).flatMap(URL.init(string:)))?.host()?.lowercased() ?? ""
-    }
-
-    /// The pages showing in a browser window. Doesn't look inside one, so a page that isn't a call is never read.
-    private static func webAreas(_ window: AXUIElement, deadline: Date) -> [AXUIElement] {
-        var found: [AXUIElement] = [], budget = 600
-        func walk(_ e: AXUIElement, _ depth: Int) {
-            guard depth <= 14, budget > 0, Date() < deadline else { return }
-            budget -= 1
-            if string(e, kAXRoleAttribute) == "AXWebArea" { found.append(e); return }
-            for child in elements(e, kAXChildrenAttribute) { walk(child, depth + 1) }
-        }
-        walk(window, 0)
-        return found
-    }
 }
 #endif

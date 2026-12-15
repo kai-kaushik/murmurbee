@@ -81,7 +81,7 @@ struct SetupView: View {
                 }
                 Divider()
                 StepRow(ok: permissions.accessibility, title: "Accessibility",
-                        detail: "To paste at your cursor and read the app you're in.", action: "Open Settings") {
+                        detail: "To paste at your cursor, and read the app you're in and who is on a call.", action: "Open Settings") {
                     _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
                     SystemPane.open(SystemPane.accessibility)
                 }

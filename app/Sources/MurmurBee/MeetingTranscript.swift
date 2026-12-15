@@ -188,6 +188,41 @@ enum MeetingTranscript {
             String(format: "[%02d:%02d] %@: %@", Int(l.s / 60), Int(l.s) % 60, l.spk, l.text.joined(separator: " "))
         }.joined(separator: "\n")
     }
+
+    /// The speaker of one "[mm:ss] Speaker: text" line.
+    private static func speaker(_ line: Substring) -> (close: String.Index, name: Substring)? {
+        guard let close = line.firstIndex(of: "]") else { return nil }
+        let rest = line[line.index(after: close)...]
+        guard rest.hasPrefix(" "), let colon = rest.firstIndex(of: ":") else { return nil }
+        return (close, rest[rest.index(after: rest.startIndex)..<colon])
+    }
+
+    /// Everyone with a line in the transcript, in order of first line.
+    static func speakers(in transcript: String) -> [String] {
+        var out: [String] = []
+        for line in transcript.split(separator: "\n") {
+            if let s = speaker(line)?.name, !out.contains(String(s)) { out.append(String(s)) }
+        }
+        return out
+    }
+
+    /// The transcript with one speaker's lines given another name.
+    static func rename(_ transcript: String, from old: String, to new: String) -> String {
+        transcript.components(separatedBy: "\n").map { line in
+            guard let s = speaker(Substring(line)), s.name == old else { return line }
+            return String(line[...s.close]) + " \(new):" + line[s.name.endIndex...].dropFirst()
+        }.joined(separator: "\n")
+    }
+
+    /// On a call with one other person, the transcript with their name on their lines: only when the call has one
+    /// other voice and the call's window showed one other person, so there is nobody to mix them up with. Nil
+    /// otherwise, and the lines stay "Speaker 2" for you to name.
+    static func nameTheOther(_ transcript: String, you: String, people: [String]) -> String? {
+        guard !you.isEmpty, people.count == 1 else { return nil }
+        let others = speakers(in: transcript).filter { $0 != you }
+        guard others.count == 1, let other = others.first, other.hasPrefix("Speaker ") else { return nil }
+        return rename(transcript, from: other, to: people[0])
+    }
 }
 
 /// The prompt behind the notes. M06b's, plus two lines from M11 (whether attempts worked, no secrets), plus the notes

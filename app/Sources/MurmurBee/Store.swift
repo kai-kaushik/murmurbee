@@ -49,6 +49,8 @@ struct Meeting: Identifiable, Hashable, Sendable {
     var you = ""
     /// Spellings given to the notes model, separated by "; ".
     var vocab = ""
+    /// The other people the call's window showed while it recorded, most often first, separated by "; ".
+    var people = ""
 
     /// The notes to read and copy: the model's, then what you typed, word for word.
     var fullNotes: String {
@@ -102,6 +104,7 @@ actor Store {
               id INTEGER PRIMARY KEY, created_at TEXT, title TEXT, duration_s REAL, status TEXT, typed TEXT,
               transcript TEXT, notes TEXT, problem TEXT, you TEXT, vocab TEXT);
             """, nil, nil, nil)
+        sqlite3_exec(db, "ALTER TABLE meetings ADD COLUMN people TEXT", nil, nil, nil)  // 0.1.16; fails harmlessly once added
         // Imported rows (e.g. from Wispr Flow) carry their original id, so importing twice adds nothing.
         sqlite3_exec(db, "CREATE UNIQUE INDEX IF NOT EXISTS dictations_import_id ON dictations(import_id)", nil, nil, nil)
     }
@@ -282,7 +285,7 @@ actor Store {
     func saveMeeting(_ m: Meeting) {
         let sql = """
             UPDATE meetings SET title = ?, duration_s = ?, status = ?, typed = ?, transcript = ?, notes = ?, problem = ?,
-              you = ?, vocab = ? WHERE id = ?
+              you = ?, vocab = ?, people = ? WHERE id = ?
             """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -290,17 +293,17 @@ actor Store {
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(stmt, 1, m.title, -1, transient)
         sqlite3_bind_double(stmt, 2, m.durationS)
-        for (i, t) in [m.status.rawValue, m.typed, m.transcript, m.notes, m.problem, m.you, m.vocab].enumerated() {
+        for (i, t) in [m.status.rawValue, m.typed, m.transcript, m.notes, m.problem, m.you, m.vocab, m.people].enumerated() {
             sqlite3_bind_text(stmt, Int32(3 + i), t, -1, transient)
         }
-        sqlite3_bind_int64(stmt, 10, m.id)
+        sqlite3_bind_int64(stmt, 11, m.id)
         sqlite3_step(stmt)
     }
 
     /// Newest first.
     func meetings() -> [Meeting] {
         let sql = """
-            SELECT id, created_at, title, duration_s, status, typed, transcript, notes, problem, you, vocab
+            SELECT id, created_at, title, duration_s, status, typed, transcript, notes, problem, you, vocab, people
             FROM meetings ORDER BY id DESC
             """
         var stmt: OpaquePointer?
@@ -313,7 +316,7 @@ actor Store {
             out.append(Meeting(id: sqlite3_column_int64(stmt, 0), date: iso.date(from: text(1)) ?? .distantPast, title: text(2),
                                durationS: sqlite3_column_double(stmt, 3), status: Meeting.Status(rawValue: text(4)) ?? .failed,
                                typed: text(5), transcript: text(6), notes: text(7), problem: text(8), you: text(9),
-                               vocab: text(10)))
+                               vocab: text(10), people: text(11)))
         }
         return out
     }

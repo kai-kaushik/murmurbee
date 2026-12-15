@@ -44,6 +44,11 @@ enum Snapshots {
             save(HubView(model: meetings, store: Store(), settings: .shared, permissions: p, deleteHistory: {})
                     .frame(width: 920, height: 640), light ? "hub-meetings-light" : "hub-meetings", dir, light: light)
         }
+        for light in [false, true] {
+            save(RenameSpeaker(old: "Speaker 2", name: .constant("Speaker 2"), people: ["Dana Cruz", "Robin Hale", "Jordan Blake", "Alex Kim", "Sam Lee"]) { _ in },
+                 light ? "rename-speaker-light" : "rename-speaker", dir, light: light)
+        }
+        save(RenameSpeaker(old: "Speaker 2", name: .constant("Speaker 2"), people: []) { _ in }, "rename-speaker-nobody", dir)
         let live = Meeting(id: 3, date: Date(), title: "Call on Zoom", status: .recording, typed: "ask about the ninth")
         MeetingController.shared.preview([live, sample], selected: 3, recording: 3)
         save(HubView(model: meetings, store: Store(), settings: .shared, permissions: p, deleteHistory: {})

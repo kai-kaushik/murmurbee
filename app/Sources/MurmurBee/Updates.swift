@@ -50,6 +50,11 @@ final class Updates: NSObject, SPUUpdaterDelegate {
 @MainActor
 enum ReleaseNotes {
     static let byVersion: [String: [String]] = [
+        "0.1.16": [
+            "On a call with one other person, the transcript and notes can now use their name instead of \"Speaker 2\". On a group call, click a speaker's name and pick from the people who were there. Works with Google Meet in English, Slack huddles and WhatsApp, as long as the call's window is open.",
+            "To do that, MurmurBee looks at the call's own window while it records and keeps only the names, on your Mac. It skips chat and anything you type, and it needs the Accessibility permission you already gave it.",
+            "If your Mac is short of memory when a meeting ends, the standard model writes the notes instead of the bigger one, so they don't take many minutes. MurmurBee tells you when it does that.",
+        ],
         "0.1.15": [
             "Connect Claude, Codex or another AI assistant to MurmurBee, and it can read your meetings and dictations to answer questions about them. It runs on your Mac and can only read. Settings shows how, and has a switch to turn it off.",
             "The meeting clock could stop at 0:00 and your side of the call go unrecorded. Recording now carries on when your microphone or speakers misbehave mid-call.",

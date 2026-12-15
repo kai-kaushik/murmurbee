@@ -4,7 +4,7 @@
 
 ## Why
 
-People want to ask Claude, Codex or another assistant about their past meetings ("what did I agree with Shaq last
+People want to ask Claude, Codex or another assistant about their past meetings ("what did I agree with Robin last
 week?") and pull out action items, without copying notes by hand. MurmurBee already has everything on the Mac; this
 lets an assistant the user chooses read it.
 

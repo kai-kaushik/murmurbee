@@ -355,6 +355,14 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--fetch-pinned
     RunLoop.main.run()
 }
 
+#if DEBUG
+// Checks the names read from a call's window, on a made-up window of our own (never another app's):
+//   MurmurBee --people-test
+if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--people-test" {
+    CallPeopleTest.run()
+}
+#endif
+
 // Checks the speaker probe on a made-up call window of our own (never another app's):  MurmurBee --probe-test <out.jsonl>
 if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--probe-test" {
     SpeakerProbeTest.run(to: URL(fileURLWithPath: CommandLine.arguments[2]))

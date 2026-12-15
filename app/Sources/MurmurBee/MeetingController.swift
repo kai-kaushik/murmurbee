@@ -37,6 +37,7 @@ final class MeetingController {
 
     @ObservationIgnored private let recorder = MeetingRecorder()
     @ObservationIgnored private let bar = MeetingBar()
+    @ObservationIgnored private let people = CallPeople()
 #if SPEAKER_PROBE
     @ObservationIgnored private let probe = SpeakerProbe()
 #endif
@@ -121,10 +122,11 @@ final class MeetingController {
                 lastCallApp = now
             }
             callAudioMissing = callApp && recorder.callHeard == nil && elapsed > 30
+            let target = CallWindow.target(for: apps.map(\.bundle))
+            people.tick(target: target)
 #if SPEAKER_PROBE
             probe.tick(elapsed: elapsed, call: recorder.callHeard.map { now.timeIntervalSince($0) < 1 } ?? false,
-                       mic: recorder.micHeard.map { now.timeIntervalSince($0) < 1 } ?? false,
-                       target: SpeakerProbe.target(for: apps.map(\.bundle)))
+                       mic: recorder.micHeard.map { now.timeIntervalSince($0) < 1 } ?? false, target: target)
 #endif
             let state = AutoStop.State(elapsed: elapsed, sawCallApp: callApp, sinceCallApp: now.timeIntervalSince(lastCallApp),
                                        sinceCallSound: now.timeIntervalSince(recorder.callHeard ?? started),
@@ -215,6 +217,7 @@ final class MeetingController {
             selectedID = id
             await reload()
             setPhase(.recording)
+            people.start()
 #if SPEAKER_PROBE
             probe.start(to: SpeakerProbe.file(id), meeting: id)
 #endif
@@ -235,7 +238,8 @@ final class MeetingController {
         setPhase(.idle)
         saveTyped?.cancel()
         Task {
-            await updated(id) { $0.durationS = duration; $0.status = .processing }
+            let others = await people.finish()
+            await updated(id) { $0.durationS = duration; $0.status = .processing; $0.people = others.joined(separator: "; ") }
             queue.append(id)
             drain()
         }
@@ -245,6 +249,7 @@ final class MeetingController {
     func stopForQuit() {
         guard phase == .recording else { return }
         recorder.stop()
+        people.cancel()
 #if SPEAKER_PROBE
         probe.stop()
         probe.drain()
@@ -274,10 +279,7 @@ final class MeetingController {
         let mention = try? NSRegularExpression(pattern: "\\b\(NSRegularExpression.escapedPattern(for: old))\\b")
         Task {
             await updated(id) { m in
-                m.transcript = m.transcript.components(separatedBy: "\n").map { line in
-                    guard let close = line.firstIndex(of: "]"), line[line.index(after: close)...].hasPrefix(" \(old):") else { return line }
-                    return String(line[...close]) + " \(name):" + line[line.index(close, offsetBy: old.count + 3)...]
-                }.joined(separator: "\n")
+                m.transcript = MeetingTranscript.rename(m.transcript, from: old, to: name)
                 if let mention {
                     m.notes = mention.stringByReplacingMatches(in: m.notes, range: NSRange(m.notes.startIndex..., in: m.notes),
                                                                withTemplate: NSRegularExpression.escapedTemplate(for: name))
@@ -328,20 +330,24 @@ final class MeetingController {
         do {
             if m.transcript.isEmpty { try await makeTranscript(id) }
             guard let m = meetings.first(where: { $0.id == id }), !m.transcript.isEmpty else { return }
-            let model = try await notesModel(id)
-            progress[id] = "Writing your notes…"
+            let (model, short) = try await notesModel(id)
+            progress[id] = short ? "Writing your notes with the standard model, as memory is short…" : "Writing your notes…"
             PersonalTrainer.setPaused(true)  // both want the GPU, and these are the notes you're waiting for
             defer { PersonalTrainer.setPaused(false) }
             let prompt = MeetingPrompt.notes(you: m.you.isEmpty ? nil : m.you,
                                              vocab: m.vocab.isEmpty ? [] : m.vocab.components(separatedBy: "; "),
                                              typed: m.typed, transcript: m.transcript)
+            let began = Date(), available = ModelStore.availableMemory
             let (notes, title) = try await MeetingPipeline.writeNotes(prompt: prompt, model: model)
+            MeetingPipeline.log("meeting \(id): notes by \(model.lastPathComponent) in \(Int(Date().timeIntervalSince(began))) s, "
+                                + "\(ModelStore.gigabytes(available)) of memory free at the start")
             await updated(id) { m in
                 m.notes = notes; m.status = .ready; m.problem = ""
                 // Only replaces the name it was given when recording started, never one you typed.
                 if !title.isEmpty, Self.isDefaultTitle(m.title) { m.title = title }
             }
-            flash("Your meeting notes are ready")
+            flash(short ? "Your meeting notes are ready. Memory was short, so the standard model wrote them"
+                        : "Your meeting notes are ready")
         } catch {
             await updated(id) { $0.status = .failed; $0.problem = error.localizedDescription }
         }
@@ -367,10 +373,14 @@ final class MeetingController {
             discardAudio(dir, id)
             throw MeetingError.noSpeech
         }
+        // On a call with one other person, their name from the call's window goes on their lines.
+        let others = meetings.first(where: { $0.id == id })?.people.components(separatedBy: "; ").filter { !$0.isEmpty } ?? []
+        let named = MeetingTranscript.nameTheOther(t.text, you: t.you ?? "", people: others)
+        if named != nil { MeetingPipeline.log("meeting \(id): the other speaker named from the call window") }
         await updated(id) {
-            $0.transcript = t.text
+            $0.transcript = named ?? t.text
             $0.you = t.you ?? ""
-            $0.vocab = t.vocab.joined(separator: "; ")
+            $0.vocab = (t.vocab + others.filter { !t.vocab.contains($0) }).joined(separator: "; ")
         }
         // The transcript is safely saved, so the recording goes now, before the slow part.
         discardAudio(dir, id)
@@ -388,23 +398,36 @@ final class MeetingController {
     }
 
     /// The notes model in use, downloading it the first time: the bigger one if you chose it and the Mac can run it.
-    private func notesModel(_ id: Int64) async throws -> URL {
+    /// `short` is true when you chose the bigger one but memory is too short for it right now, so the standard one
+    /// writes these notes instead: on 15 Dec, with dev servers, Docker and Ollama running, loading 15 GB anyway sent
+    /// the Mac into swap and the notes took over 10 minutes instead of 2. Only if the standard one is installed, so
+    /// this never starts a download.
+    private func notesModel(_ id: Int64) async throws -> (model: URL, short: Bool) {
         if settings.accurateNotes && ModelStore.canRunAccurateNotes {
-            if let dir = ModelStore.installedNotes(accurate: true) { return dir }
+            if let dir = ModelStore.installedNotes(accurate: true) {
+                let available = ModelStore.availableMemory, need = ModelStore.accurateNotesMemory
+                if available < need, let standard = ModelStore.installedNotes(accurate: false) {
+                    MeetingPipeline.log("meeting \(id): \(ModelStore.gigabytes(available)) of memory free and the accurate "
+                                        + "notes model needs about \(ModelStore.gigabytes(need)), so the standard one writes these notes")
+                    return (standard, true)
+                }
+                return (dir, false)
+            }
             let task = downloadAccurate()
             while modelProgress != nil {  // mirror the shared download's progress onto this meeting
                 progress[id] = modelProgress
                 try? await Task.sleep(for: .milliseconds(500))
             }
-            return try await task.value
+            return (try await task.value, false)
         }
-        if let dir = ModelStore.installedNotes(accurate: false) { return dir }
+        if let dir = ModelStore.installedNotes(accurate: false) { return (dir, false) }
         progress[id] = "Downloading the notes model…"
-        return try await ModelStore.download(ModelStore.notes, into: ModelStore.notesDirectory) { p in
+        let dir = try await ModelStore.download(ModelStore.notes, into: ModelStore.notesDirectory) { p in
             Task { @MainActor [weak self] in
                 self?.progress[id] = String(format: "Downloading the notes model… %.0f%%", p * 100)
             }
         }
+        return (dir, false)
     }
 
     // MARK: Choosing the notes model

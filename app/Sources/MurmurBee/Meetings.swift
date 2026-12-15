@@ -100,6 +100,48 @@ struct MeetingsPane: View {
     }
 }
 
+/// Gives a speaker a name: type one, or pick someone the call's window showed. A sheet because a macOS alert shows
+/// at most three buttons, so on a group call it dropped most of the names and Cancel with them.
+struct RenameSpeaker: View {
+    let old: String
+    @Binding var name: String
+    let people: [String]
+    /// The name chosen, nil for Cancel.
+    let done: (String?) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Rename \(old)").font(Brand.sora(16)).foregroundStyle(Brand.linen)
+            if !people.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("On the call").font(.system(size: 12)).foregroundStyle(Brand.sand)
+                    ForEach(people, id: \.self) { person in
+                        Button { done(person) } label: {
+                            Text(person).font(.system(size: 13)).foregroundStyle(Brand.linen).lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10).padding(.vertical, 7)
+                                .background(Brand.raised, in: RoundedRectangle(cornerRadius: 7))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            TextField(people.isEmpty ? "Name" : "Or type a name", text: $name).textFieldStyle(.roundedBorder)
+                .onSubmit { done(name) }
+            Text("Changes the name in this meeting's transcript and notes.")
+                .font(.system(size: 12)).foregroundStyle(Brand.sand).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 14) {
+                Spacer()
+                Button("Cancel") { done(nil) }.buttonStyle(.plain).foregroundStyle(Brand.sand).keyboardShortcut(.cancelAction)
+                Button("Rename") { done(name) }.buttonStyle(HoneyButton())
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20).frame(width: 320).background(Brand.night)
+    }
+}
+
 private struct MeetingDetail: View {
     enum Tab: String, CaseIterable { case notes = "Notes", transcript = "Transcript" }
 
@@ -117,6 +159,12 @@ private struct MeetingDetail: View {
     @State private var newName = ""
 
     private var recording: Bool { meeting.id == meetings.currentID }
+    /// Names to offer when renaming a speaker: who the call's window showed, less anyone already named in the
+    /// transcript. At most eight, so the choices stay a short list.
+    private var onTheCall: [String] {
+        let named = Set(MeetingTranscript.speakers(in: meeting.transcript))
+        return Array(meeting.people.components(separatedBy: "; ").filter { !$0.isEmpty && !named.contains($0) }.prefix(8))
+    }
     private var busy: Bool { meeting.status == .processing }
 
     var body: some View {
@@ -138,15 +186,11 @@ private struct MeetingDetail: View {
         } message: {
             Text("This removes its notes and transcript from this Mac.")
         }
-        .alert("Rename \(renaming ?? "")", isPresented: Binding { renaming != nil } set: { if !$0 { renaming = nil } }) {
-            TextField("Name", text: $newName)
-            Button("Rename") {
-                if let old = renaming { meetings.renameSpeaker(old, to: newName, id: meeting.id) }
+        .sheet(isPresented: Binding { renaming != nil } set: { if !$0 { renaming = nil } }) {
+            RenameSpeaker(old: renaming ?? "", name: $newName, people: onTheCall) { name in
+                if let old = renaming, let name { meetings.renameSpeaker(old, to: name, id: meeting.id) }
                 renaming = nil
             }
-            Button("Cancel", role: .cancel) { renaming = nil }
-        } message: {
-            Text("Changes the name in this meeting's transcript and notes.")
         }
     }
 

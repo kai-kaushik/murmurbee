@@ -29,8 +29,8 @@ enum MCPCheck {
         let meetings = call("list_meetings")
         expect(meetings.contains("Launch plan") && meetings.contains("Pricing call"), "lists ready meetings")
         expect(!meetings.contains("Still recording"), "leaves out a meeting that is still recording")
-        expect(meetings.contains("Shaq") && meetings.contains("2 action items"), "people and action-item count")
-        expect(call("list_meetings", #"{"person":"shaq"}"#).contains("Launch plan") && !call("list_meetings", #"{"person":"shaq"}"#).contains("Pricing call"), "filters by person")
+        expect(meetings.contains("Robin") && meetings.contains("2 action items"), "people and action-item count")
+        expect(call("list_meetings", #"{"person":"robin"}"#).contains("Launch plan") && !call("list_meetings", #"{"person":"robin"}"#).contains("Pricing call"), "filters by person")
         expect(call("list_meetings", #"{"since":"2026-12-05"}"#).contains("Pricing call") && !call("list_meetings", #"{"since":"2026-12-05"}"#).contains("Launch plan"), "filters by date")
 
         let one = call("get_meeting", #"{"id":1}"#)
@@ -40,7 +40,7 @@ enum MCPCheck {
         expect(call("get_meeting", #"{"id":99}"#).contains("No meeting with id 99"), "unknown id")
 
         let items = call("list_action_items")
-        expect(items.contains("Send the deck to Shaq") && items.contains("Book the venue") && !items.contains("None"), "action items, without \"None\"")
+        expect(items.contains("Send the deck to Robin") && items.contains("Book the venue") && !items.contains("None"), "action items, without \"None\"")
 
         let found = call("search", #"{"query":"venue"}"#)
         expect(found.contains("Launch plan") && found.contains("Book the venue for Friday"), "search finds meetings and dictations")
@@ -64,9 +64,9 @@ enum MCPCheck {
         var db: OpaquePointer?
         sqlite3_open(path, &db)
         defer { sqlite3_close(db) }
-        let notes = "## Summary\nPlanning the launch.\n\n## Decisions\n- Launch on Friday\n\n## Action items\n- Send the deck to Shaq\n- Book the venue\n"
+        let notes = "## Summary\nPlanning the launch.\n\n## Decisions\n- Launch on Friday\n\n## Action items\n- Send the deck to Robin\n- Book the venue\n"
         let notes2 = "## Summary\nPricing.\n\n## Action items\n- None\n"
-        let transcript = "[00:01] Kai: Shall we book the venue?\n[00:04] Shaq: Yes, and send me the deck."
+        let transcript = "[00:01] Kai: Shall we book the venue?\n[00:04] Robin: Yes, and send me the deck."
         sqlite3_exec(db, """
             PRAGMA journal_mode=WAL;
             CREATE TABLE meetings (id INTEGER PRIMARY KEY, created_at TEXT, title TEXT, duration_s REAL, status TEXT, typed TEXT,
