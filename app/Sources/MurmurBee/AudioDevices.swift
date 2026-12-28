@@ -1,3 +1,4 @@
+import AVFoundation
 import AudioToolbox
 import CoreAudio
 import Foundation
@@ -82,5 +83,33 @@ enum AudioDevices {
         var v: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &v) == noErr ? v : nil
+    }
+}
+
+/// Mixing a mic's channels down to one, for meetings and dictation alike.
+enum MicMix {
+    /// Several channels averaged into one, before the rate is changed. AVAudioConverter's own downmix gives exact
+    /// zeros for channels without a named layout, and that is what the built-in mic becomes while a calling app
+    /// uses voice processing: three unnamed channels, all with your voice in them. Both WhatsApp calls (14 and 22)
+    /// lost everything you said that way (M17). Only those are mixed here: stereo, and anything that isn't plain
+    /// float channels, is left to the converter as before, so the levels the meeting filters were tuned on don't move.
+    static func mono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer {
+        let n = Int(buffer.format.channelCount), frames = Int(buffer.frameLength)
+        let family = (buffer.format.channelLayout?.layoutTag ?? kAudioChannelLayoutTag_Unknown) >> 16
+        let unnamed = family == kAudioChannelLayoutTag_DiscreteInOrder >> 16 || family == kAudioChannelLayoutTag_Unknown >> 16
+        guard n > 2 || (n == 2 && unnamed && buffer.format.channelLayout != nil), buffer.format.commonFormat == .pcmFormatFloat32, !buffer.format.isInterleaved,
+              let input = buffer.floatChannelData,
+              let one = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: buffer.format.sampleRate,
+                                      channels: 1, interleaved: false),
+              let out = AVAudioPCMBuffer(pcmFormat: one, frameCapacity: buffer.frameLength),
+              let mixed = out.floatChannelData?[0] else { return buffer }
+        out.frameLength = buffer.frameLength
+        let scale = 1 / Float(n)
+        for i in 0..<frames {
+            var sum: Float = 0
+            for c in 0..<n { sum += input[c][i] }
+            mixed[i] = sum * scale
+        }
+        return out
     }
 }

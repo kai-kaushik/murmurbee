@@ -15,13 +15,15 @@ enum MeetingPipeline {
         var micWords = 0, micKept = 0, micEchoes = 0, micQuiet = 0, callWords = 0, speakers = 0
         /// Share of each channel's seconds with sound at speaking level; nil when it wasn't measured.
         var micSound: Double?, callSound: Double?
+        /// How many voices the call's window put a name to (counts only), if it showed who was speaking.
+        var named = ""
 
         /// Counts only, never what was said: enough to tell afterwards whether a thin transcript came from a silent
         /// channel, from the recogniser, or from the filter that removes the speakers' sound from your mic.
         var summary: String {
             func pct(_ x: Double?) -> String { x.map { "\(Int(($0 * 100).rounded()))%" } ?? "?" }
             return "mic \(micWords) words, kept \(micKept) (echo \(micEchoes), under the call \(micQuiet)), sound \(pct(micSound)); "
-                + "call \(callWords) words, \(speakers) speakers, sound \(pct(callSound))"
+                + "call \(callWords) words, \(speakers) speakers, sound \(pct(callSound))" + named
         }
     }
 
@@ -92,6 +94,13 @@ enum MeetingPipeline {
             out.callSound = soundShare(callAudio)
             out.speakers = Set(others.map(\.spk)).count
             spoken = (kept.map { w in var w = w; w.spk = you; return w } + others).sorted { $0.s < $1.s }
+        }
+        let marks = CallMark.load(from: dir)
+        if !marks.isEmpty {
+            let unnamed = { (ws: [MeetingWord]) in Set(ws.map(\.spk).filter { $0.hasPrefix("Speaker ") }).count }
+            let before = unnamed(spoken)
+            spoken = MeetingTranscript.nameVoices(spoken, marks: marks, you: out.you)
+            out.named = "; \(before - unnamed(spoken)) of \(before) voices named from \(marks.count) sightings"
         }
         let terms = Vocabulary.dictionary().filter { !$0.contains("@") }
         out.vocab = MeetingTranscript.select(spoken.map(\.w).joined(separator: " "), terms: terms)

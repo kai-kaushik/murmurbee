@@ -930,6 +930,50 @@ real call.
   purgeable and file-cache pages) and uses the standard model when that is under the weights plus 4 GB. Meeting 19
   started with 8.3 GB against 19.4 GB needed, and the standard model took 123 s. These are two different meetings, so
   that isn't a like-for-like speed comparison, and the two sets of notes weren't compared for quality.
+- **First calls with 0.1.16 (16 Dec):** meeting 20 (Meet, 5 min, three other people) and 21 (Slack huddle, 7.5 min, two).
+  - *Names:* read on both, and right, apart from one bot: an AI notes guest whose label is "<first name> (<company>)"
+    got through the bot filter. On call 20 the probe, which searches for the page at every look, could read the people
+    in 24 of 89 looks; the app, which now keeps the page, still got every name. The fix works on a real call.
+  - *Voices:* the diarizer heard two other voices on call 20, where three people spoke, so one label covers two people.
+  - *Notes:* both were written by the standard model (5.5 and 4.0 GB of memory free). Both put words against the
+    wrong person, e.g. what one speaker said about the weather where they are given to somebody else.
+- **Correction (16 Dec): the window does say who is speaking, on Slack and on Meet.** The conclusion above was wrong.
+  - *Why it was missed:* the first score followed each place in the window. Both apps reorder and rebuild their tiles,
+    so one person's marker was spread over many places and no single one followed a voice.
+  - *Redone per person* (`scripts/meetings/speaker_votes.py`): find the marker, take the one named person nearest to it,
+    and count who is marked while each voice in the transcript talks. Slack's marker is a readable class,
+    `p-huddle_peer_tile__overlay--active_speaker`. Meet's is `kssMZb`, the same from 9 to 16 Dec, but generated, so it
+    can change without notice.
+  - *Result,* share of a voice's marked looks that go to its top name:
+
+    | Call | App | Others' voices, votes for the top name | Your own voice (name known) |
+    |---|---|---|---|
+    | 10 | Meet | 95/114, 525/570, 14/24, 45/57 (this one is you) | not labelled |
+    | 15 | Slack | 80/97, 27/34, 54/70 | 10/14 |
+    | 16 | Meet | 166/167, 6/7 | 18/21 |
+    | 17 | Meet | 117/121 | 299/313 |
+    | 20 | Meet | 6/7, 1/2 | 10/13 |
+    | 21 | Slack | 112/113, 136/144 | 150/171 |
+
+  - *Checked against something known:* your own voice went to your own name on all five calls where it is labelled, the
+    one-on-one gave the only other person, and what is said on call 21 confirms both names there. The other names on
+    calls 10, 15, 16 and 20 haven't been checked by anyone who was there.
+  - *Limits:* calls 18 and 19 have no readable looks; call 20 has too few to name its second voice. A voice that
+    covers two people can't be put right by one name for the whole voice.
+- **Built on 16 Dec (released in 0.1.17):**
+  - While a meeting records, `CallPeople` looks every 2 s (was 5) and also notes who is marked as speaking, when the
+    mark sits with exactly one named person and the look wasn't cut short. On the recorded calls the name was never
+    more than one level from the mark. WhatsApp's "<name> is speaking" counts too.
+  - Those sightings are saved next to the recording (`speaking.json`) and deleted with it.
+  - A voice gets a name with at least 5 sightings while it alone is talking, 75% of them the same person. Sightings
+    are read 1 s early, the lag that fitted best. Yours count against, so an echo of you doesn't get a name.
+  - *Replayed through the app's code* on the six calls with sightings (`--name-voices`, debug only; a look every 2 s,
+    cut looks left out, word times estimated from the transcript's line times): 9 of 15 other voices named: all three
+    on call 15, both on 21, the one on 17, one of three on 16, two of four on 10 (its fifth voice is you), and none
+    of two on 20 (too few sightings). Voices under the bar stay "Speaker 2".
+  - The thresholds were chosen on these same calls, so this is not an independent test. The next calls are.
+  - Also fixed: an AI guest shown as "Claude (<company>)" is no longer taken for a person. Somebody called Claude is,
+    also as "Claude (Guest)".
 
 ### M16: the meeting clock that stayed at 0:00, and a meeting lost to the speaker step (10–12 Dec)
 
@@ -971,3 +1015,46 @@ real call.
 - **Not covered:** why the mic delivered nothing for its first 3 s and why the call tap was starved in meeting 12.
   The new log lines should show it next time. Dictation's engine (Recorder.swift) still calls `installTap` without the
   catch.
+
+### M17: your side of WhatsApp calls goes silent (23 Dec)
+
+- **What happened:** both WhatsApp calls recorded so far, meeting 14 (13 Dec, 1 min) and meeting 22 (22 Dec, 4 min),
+  have nothing from your mic: 0 words, sound in 0% of seconds, while the call audio was fine. In both the mic
+  restarted for a device change at the moment the call ended, and at no other time. Every Meet and Slack call had
+  your side. Meeting 22's notes then gave the other person's words to you, since the prompt says your lines are labelled with your name and there were none.
+- **Hypothesis:** WhatsApp turns on Apple's voice processing for the mic, as FaceTime does; Chrome (Meet) and Slack
+  do their own echo cancelling and don't. Something about that mode silences MurmurBee.
+- **Method:** debug-only checks on this Mac, built-in mic, nothing kept. `--vpio-hold` holds the mic with voice
+  processing on in a second process; `--mic-levels` prints each second's loudest sample per channel and after each
+  way of mixing to one channel; `--record-test` runs the meeting recorder and marks each second of mic.wav that is
+  exact zeros; `--dictation-levels` does the same for dictation's recorder.
+- **Results:**
+  - With voice processing on in another process, the built-in mic is offered as 3 channels with an unnamed layout
+    (`DiscreteInOrder`) instead of 1. All three carry sound.
+  - AVAudioConverter, asked to mix those to one (`downmix = true`, as the meeting recorder did), outputs exact zeros.
+    Without downmix (as dictation did) it outputs exact zeros too. Both recorders were silent for the whole time.
+  - The recorder started before voice processing came on got a device-change notice, restarted, and was then silent
+    as well if the format was 3 channels; started while voice processing was already on (answering, then accepting
+    the offer, as on both WhatsApp calls), it was silent from the first second and restarts didn't help.
+  - Averaging the channels before converting gives the sound back: 16 of 16 seconds with signal in the "already on"
+    order, 16 of 16 when it comes on mid-recording, and dictation 0% exact zeros (100% before).
+  - Level: a phrase played from the Mac's speakers came in about 25 dB lower in this mode (peaks around -40 dBFS
+    against -17), with the test's ducking turned off. Some of that may still be ducking; it needs a real voice to
+    settle. If your voice really is that much quieter, the loudness rule (M04) could drop words of yours said over
+    the other person.
+- **Fix (released in 0.1.17):** `MicMix.mono` averages unnamed multi-channel input (3 or more channels, or 2 with an
+  unnamed layout) before conversion, in both the meeting recorder and dictation; stereo and everything else go
+  through the converter as before. meetings.log says when the mic is in this mode. The notes prompt says, when the
+  transcript has no line of yours, that none of the lines are yours.
+- **Not done:** a correction for the lower level, until a real call shows how much quieter your voice is. Meetings 14
+  and 22 can't be recovered; the recordings were deleted after transcription.
+- **Meeting 22 and names:** WhatsApp's "is speaking" label gave 75 sightings; replayed through `nameVoices`, the
+  call's main voice gets the contact's name and a second 9-word voice stays unnamed.
+- **First real call with the fix (23 Dec):** meeting 23, WhatsApp, 11.8 min, one other person. The log shows the
+  3-channel mode, and your mic had sound in 88% of seconds and 2,052 words, against 0 on both earlier calls. Of those,
+  1,088 were removed as echo of the other person and 246 by the loudness rule, leaving 718. That 246 is far more than
+  on calls 20 and 21 (25 and 10), so the rule may be dropping some of your words in this mode. It can't be checked,
+  because the recording is deleted; the level correction is still open. Both of the call's voices got a name, from
+  192 sightings.
+- **Not tested before the release:** naming the voices on a live group call. It has only been replayed on six
+  recorded ones (M15).

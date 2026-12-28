@@ -50,6 +50,13 @@ final class Updates: NSObject, SPUUpdaterDelegate {
 @MainActor
 enum ReleaseNotes {
     static let byVersion: [String: [String]] = [
+        "0.1.17": [
+            "On a group call, MurmurBee can now put names on the voices by itself, by noticing who the call's window marks as speaking. When it isn't sure, a voice stays \"Speaker 2\" and you can click it to pick a name. Works with Google Meet in English, Slack huddles and WhatsApp, as long as the call's window is open.",
+            "Who was speaking when is kept on your Mac with the recording, and deleted with it once the transcript is made.",
+            "Your side of WhatsApp calls was missing from the transcript when you used your Mac's own microphone. It's recorded now, and dictating during a call like that works too.",
+            "If your microphone picks up nothing on a call, the notes no longer give the other person's words to you.",
+            "An AI assistant that joins a call as a guest is no longer listed as one of the people.",
+        ],
         "0.1.16": [
             "On a call with one other person, the transcript and notes can now use their name instead of \"Speaker 2\". On a group call, click a speaker's name and pick from the people who were there. Works with Google Meet in English, Slack huddles and WhatsApp, as long as the call's window is open.",
             "To do that, MurmurBee looks at the call's own window while it records and keeps only the names, on your Mac. It skips chat and anything you type, and it needs the Accessibility permission you already gave it.",

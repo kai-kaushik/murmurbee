@@ -123,7 +123,7 @@ final class MeetingController {
             }
             callAudioMissing = callApp && recorder.callHeard == nil && elapsed > 30
             let target = CallWindow.target(for: apps.map(\.bundle))
-            people.tick(target: target)
+            people.tick(target: target, elapsed: elapsed)
 #if SPEAKER_PROBE
             probe.tick(elapsed: elapsed, call: recorder.callHeard.map { now.timeIntervalSince($0) < 1 } ?? false,
                        mic: recorder.micHeard.map { now.timeIntervalSince($0) < 1 } ?? false, target: target)
@@ -238,7 +238,7 @@ final class MeetingController {
         setPhase(.idle)
         saveTyped?.cancel()
         Task {
-            let others = await people.finish()
+            let others = await people.finish(in: Self.audioDir(id))
             await updated(id) { $0.durationS = duration; $0.status = .processing; $0.people = others.joined(separator: "; ") }
             queue.append(id)
             drain()
@@ -249,7 +249,7 @@ final class MeetingController {
     func stopForQuit() {
         guard phase == .recording else { return }
         recorder.stop()
-        people.cancel()
+        people.cancel(in: currentID.map { Self.audioDir($0) })
 #if SPEAKER_PROBE
         probe.stop()
         probe.drain()

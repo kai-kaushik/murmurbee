@@ -100,11 +100,106 @@ if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--record-test"
             let url = dir.appendingPathComponent("\(name).wav")
             let frames = (try? AVAudioFile(forReading: url))?.length ?? 0
             lines.append(String(format: "%@ %.1f s of audio for %.0f s recorded", name, Double(frames) / MeetingRecorder.rate, seconds))
+            if name == "mic" { try? FileManager.default.moveItem(at: url, to: dir.appendingPathComponent("mic.kept.wav")) }
             try? FileManager.default.removeItem(at: url)
         }
         lines.append("mic restarted \(recorder.micRestarts) times, call audio \(recorder.callRestarts)")
+        let kept = dir.appendingPathComponent("mic.kept.wav")
+        if let audio = try? AudioConverter().resampleAudioFile(kept) {
+            let second = Int(MeetingRecorder.rate)
+            let zero = stride(from: 0, to: max(0, audio.count - second + 1), by: second).map { s in audio[s..<s + second].contains { $0 != 0 } ? "." : "0" }
+            lines.append(String(format: "mic: sound in %.0f%% of seconds; each second, 0 = exact silence: %@", MeetingPipeline.soundShare(audio) * 100, zero.joined()))
+        }
+        try? FileManager.default.removeItem(at: kept)
     } catch { lines.append("failed: \(error.localizedDescription)") }
     try? lines.joined(separator: "\n").write(to: dir.appendingPathComponent("record-test.txt"), atomically: true, encoding: .utf8)
+    exit(0)
+}
+
+// M17: does another app's voice processing silence the mic for everyone else? (Both WhatsApp calls, 14 and 22, had a
+// silent mic.) --mic-levels prints the loudest sample each second from a plain tap on the default mic; --vpio-hold
+// holds the mic with voice processing on, as calling apps do. Run the second during the first. Nothing is kept.
+//   MurmurBee --mic-levels <seconds>      MurmurBee --vpio-hold <seconds>
+if CommandLine.arguments.count >= 3, ["--mic-levels", "--vpio-hold"].contains(CommandLine.arguments[1]) {
+    let seconds = Double(CommandLine.arguments[2]) ?? 10, vpio = CommandLine.arguments[1] == "--vpio-hold"
+    let engine = AVAudioEngine()
+    let peak = OSAllocatedUnfairLock(initialState: Float(0))
+    let chans = OSAllocatedUnfairLock(initialState: [Float]()), mixed = OSAllocatedUnfairLock(initialState: Float(0))
+    let fixed = OSAllocatedUnfairLock(initialState: Float(0)), dictated = OSAllocatedUnfairLock(initialState: Float(0))
+    do {
+        if vpio {
+            try engine.inputNode.setVoiceProcessingEnabled(true)
+            // So a sound played to measure the mic isn't turned down by this process.
+            engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
+        }
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: MeetingRecorder.rate, channels: 1, interleaved: false)!
+        let converter = AVAudioConverter(from: format, to: mono)!
+        converter.downmix = true  // as MeetingRecorder.Track did before M17
+        let dictationLike = AVAudioConverter(from: format, to: mono)!  // as Recorder (dictation) did before M17
+        print("layout:", format.channelLayout.map { String($0.layoutTag) } ?? "none")
+        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { @Sendable buffer, _ in
+            guard let data = buffer.floatChannelData else { return }
+            var each = [Float](repeating: 0, count: Int(buffer.format.channelCount))
+            for c in each.indices { for i in 0..<Int(buffer.frameLength) { each[c] = max(each[c], abs(data[c][i])) } }
+            let top = each.max() ?? 0, perChannel = each
+            peak.withLock { $0 = max($0, top) }
+            chans.withLock { v in v = v.count == perChannel.count ? zip(v, perChannel).map { max($0, $1) } : perChannel }
+            guard let out = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 4096) else { return }
+            var fed = false
+            converter.convert(to: out, error: nil) { _, status in
+                if fed { status.pointee = .noDataNow; return nil }
+                fed = true; status.pointee = .haveData; return buffer
+            }
+            var m: Float = 0
+            if let o = out.floatChannelData?[0] { for i in 0..<Int(out.frameLength) { m = max(m, abs(o[i])) } }
+            let own = MicMix.mono(buffer)
+            var r: Float = 0
+            if let o = own.floatChannelData?[0] { for i in 0..<Int(own.frameLength) { r = max(r, abs(o[i])) } }
+            let plainOut = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 4096)!
+            var fed2 = false
+            dictationLike.convert(to: plainOut, error: nil) { _, status in
+                if fed2 { status.pointee = .noDataNow; return nil }
+                fed2 = true; status.pointee = .haveData; return buffer
+            }
+            var d: Float = 0
+            if let o = plainOut.floatChannelData?[0] { for i in 0..<Int(plainOut.frameLength) { d = max(d, abs(o[i])) } }
+            let (mm, rr, dd) = (m, r, d)
+            mixed.withLock { $0 = max($0, mm) }
+            fixed.withLock { $0 = max($0, rr) }
+            dictated.withLock { $0 = max($0, dd) }
+        }
+        try engine.start()
+        print(vpio ? "vpio on, \(format)" : "plain tap, \(format)")
+    } catch { print("failed: \(error)"); exit(1) }
+    let start = Date()
+    Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        let p = peak.withLock { v -> Float in defer { v = 0 }; return v }
+        let db = { (x: Float) in String(format: "%.0f", 20 * log10(max(x, 1e-7))) }
+        let c = chans.withLock { v -> [Float] in defer { v = [] }; return v }
+        let m = mixed.withLock { v -> Float in defer { v = 0 }; return v }
+        let f = fixed.withLock { v -> Float in defer { v = 0 }; return v }
+        let dd = dictated.withLock { v -> Float in defer { v = 0 }; return v }
+        print(String(format: "%@ %4.0f s  peak %6.1f dBFS", vpio ? "vpio " : "plain", Date().timeIntervalSince(start),
+                     20 * log10(max(p, 1e-7))), " channels", c.map(db).joined(separator: " "), " converter downmix", db(m), " mixed by MicMix", db(f), " old dictation", db(dd))
+        fflush(stdout)
+    }
+    RunLoop.main.run(until: start.addingTimeInterval(seconds))
+    engine.stop()
+    exit(0)
+}
+
+// Dictation's recorder for a few seconds: how many samples, and how many were exactly zero. Nothing is kept.
+//   MurmurBee --dictation-levels <seconds>
+if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--dictation-levels" {
+    let recorder = Recorder()
+    do { try recorder.start() } catch { print("failed: \(error)"); exit(1) }
+    RunLoop.main.run(until: Date().addingTimeInterval(Double(CommandLine.arguments[2]) ?? 3))
+    let samples = recorder.snapshot(from: 0, to: recorder.count)
+    recorder.stop()
+    let zero = samples.filter { $0 == 0 }.count, peak = samples.map(abs).max() ?? 0
+    print(String(format: "dictation: %.1f s, %d%% exact zeros, peak %.1f dBFS", Double(samples.count) / Recorder.sampleRate,
+                 samples.isEmpty ? 100 : zero * 100 / samples.count, 20 * log10(max(peak, 1e-7))))
     exit(0)
 }
 
@@ -360,6 +455,9 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--fetch-pinned
 //   MurmurBee --people-test
 if CommandLine.arguments.count >= 2, CommandLine.arguments[1] == "--people-test" {
     CallPeopleTest.run()
+}
+if CommandLine.arguments.count >= 4, CommandLine.arguments[1] == "--name-voices" {
+    CallPeopleTest.replay(URL(fileURLWithPath: CommandLine.arguments[2]), you: CommandLine.arguments[3])
 }
 #endif
 

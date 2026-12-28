@@ -54,12 +54,18 @@ final class Recorder: Sendable {
         }
         let outFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32, sampleRate: Self.sampleRate, channels: 1, interleaved: false)!
-        guard let converter = AVAudioConverter(from: inFormat, to: outFormat) else {
+        // Mixed to one channel first (MicMix), as the converter alone drops all but the first channel, or gives
+        // silence when told to mix unnamed ones.
+        let mixed = inFormat.channelCount > 2 && inFormat.commonFormat == .pcmFormatFloat32 && !inFormat.isInterleaved
+            ? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: inFormat.sampleRate, channels: 1, interleaved: false)!
+            : inFormat
+        guard let converter = AVAudioConverter(from: mixed, to: outFormat) else {
             throw NSError(domain: "Recorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "No audio converter"])
         }
         let ratio = Self.sampleRate / inFormat.sampleRate
         input.removeTap(onBus: 0)  // installing a second one raises
         input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { [buf = self.buffer] buffer, _ in
+            let buffer = MicMix.mono(buffer)
             let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
             guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return }
             var fed = false

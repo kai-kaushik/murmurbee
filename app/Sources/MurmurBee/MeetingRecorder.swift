@@ -19,6 +19,7 @@ final class MeetingRecorder: @unchecked Sendable {
         private var frames: Int64 = 0
         private var lastSound: Date?
         private var lastWrite: Date?
+        private var mixed = 0
 
         init(_ url: URL, start: Double) throws {
             self.start = start
@@ -33,6 +34,9 @@ final class MeetingRecorder: @unchecked Sendable {
             defer { lock.unlock() }
             guard let file, buffer.frameLength > 0 else { return }
             lastWrite = Date()
+            let mono = MicMix.mono(buffer)
+            mixed = mono === buffer ? 0 : Int(buffer.format.channelCount)
+            let buffer = mono
             if converter?.inputFormat != buffer.format {
                 converter = AVAudioConverter(from: buffer.format, to: format)
                 converter?.downmix = true
@@ -76,7 +80,8 @@ final class MeetingRecorder: @unchecked Sendable {
         var heard: Date? { lock.lock(); defer { lock.unlock() }; return lastSound }
         /// When audio last arrived at all, silent or not: a channel that stops arriving has lost its device.
         var written: Date? { lock.lock(); defer { lock.unlock() }; return lastWrite }
-
+        /// How many unnamed channels were last mixed into one by MicMix; 0 when the input needed no mixing.
+        var mixedFrom: Int { lock.lock(); defer { lock.unlock() }; return mixed }
         /// Closing the file finalises its WAV header.
         func close() { lock.lock(); file = nil; lock.unlock() }
     }
@@ -110,6 +115,7 @@ final class MeetingRecorder: @unchecked Sendable {
     private var micChecked = Date(), callChecked = Date()
     private var pinMic = true
     private var micRestartTimes: [Date] = []
+    private var mixedNoted = 0
 #if DEBUG
     private var raiseOnNextRestart = false
 #endif
@@ -138,7 +144,7 @@ final class MeetingRecorder: @unchecked Sendable {
             with { $0 = Shared(mic: mic, call: call) }
             micDevice = device
             micChecked = Date(); callChecked = Date()
-            pinMic = true; micRestartTimes = []
+            pinMic = true; micRestartTimes = []; mixedNoted = 0
             try startMic()
             do { try startCall() } catch { note("call audio unavailable: \(error.localizedDescription)") }  // the mic alone still gives notes
         }
@@ -345,6 +351,11 @@ final class MeetingRecorder: @unchecked Sendable {
         let now = Date()
         let (mic, call) = with { ($0.mic, $0.call) }
         if let mic, now.timeIntervalSince(max(mic.written ?? .distantPast, micChecked)) > 3 { restartMic("no audio for 3 s") }
+        // Worth knowing afterwards: in this mode your voice may come in much quieter (M17).
+        if let n = mic?.mixedFrom, n != mixedNoted {
+            mixedNoted = n
+            note(n > 0 ? "mic is \(n) unnamed channels (a calling app's voice processing), mixed into one" : "mic back to normal")
+        }
         guard let call else { return }
         var reason: String?
         if let current = try? Self.defaultOutput(), current != output {

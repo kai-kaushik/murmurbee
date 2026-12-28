@@ -214,6 +214,37 @@ enum MeetingTranscript {
         }.joined(separator: "\n")
     }
 
+    /// The apps light up a speaker about a second after they start (M15).
+    static let markLag = 1.0
+
+    /// Puts names on the voices of a group call: each "Speaker" gets the person the call's window marked as speaking
+    /// while that voice talked, if they were marked at least 5 times and in three quarters of the sightings. On the
+    /// six calls with sightings (M15) that leaves a voice alone whenever it was split between people. A mark only counts
+    /// while exactly one voice is talking. Two voices can be the same person, which is how a split one is put back.
+    static func nameVoices(_ words: [MeetingWord], marks: [CallMark], you: String?) -> [MeetingWord] {
+        guard !marks.isEmpty else { return words }
+        let sorted = words.sorted { $0.s < $1.s }
+        var votes: [String: [String: Int]] = [:]
+        for m in marks {
+            let t = m.t - markLag
+            let end = sorted.partitioningIndex { $0.s > t + 0.3 }
+            let talking = Set(sorted[max(0, end - 20)..<end].filter { $0.e + 0.3 >= t }.map(\.spk))
+            if talking.count == 1, let voice = talking.first { votes[voice, default: [:]][m.name, default: 0] += 1 }
+        }
+        var names: [String: String] = [:]
+        for (voice, seen) in votes where voice.hasPrefix("Speaker ") && voice != you {
+            guard let top = seen.max(by: { $0.value < $1.value }), !top.key.isEmpty, top.value >= 5,
+                  Double(top.value) >= 0.75 * Double(seen.values.reduce(0, +)) else { continue }
+            names[voice] = top.key
+        }
+        return words.map { w in
+            guard let name = names[w.spk] else { return w }
+            var w = w
+            w.spk = name
+            return w
+        }
+    }
+
     /// On a call with one other person, the transcript with their name on their lines: only when the call has one
     /// other voice and the call's window showed one other person, so there is nobody to mix them up with. Nil
     /// otherwise, and the lines stay "Speaker 2" for you to name.
@@ -257,9 +288,14 @@ enum MeetingPrompt {
 
     /// `you` is the name on your own lines, or nil when everyone was in the room and nobody's voice is known.
     static func notes(you: String?, vocab: [String], typed: String, transcript: String) -> String {
-        let intro = you.map {
-            "Below is the transcript of a call that \($0) recorded. \($0)'s lines are labelled \($0); everyone else is "
-                + "labelled Speaker 2, Speaker 3, and so on."
+        let intro = you.map { you in
+            // With no line of yours (your mic picked up nothing), the model took the other person for you (meeting 22).
+            MeetingTranscript.speakers(in: transcript).contains(you)
+                ? "Below is the transcript of a call that \(you) recorded. \(you)'s lines are labelled \(you); everyone "
+                    + "else is labelled Speaker 2, Speaker 3, and so on."
+                : "Below is the transcript of a call that \(you) recorded. \(you)'s microphone picked up nothing, so none "
+                    + "of the lines are \(you)'s: they are the other people on the call, labelled Speaker 2, Speaker 3, and "
+                    + "so on. Never say that \(you) said something."
         } ?? "Below is the transcript of a meeting. Speakers are labelled Speaker 1, Speaker 2, and so on."
         let hint = vocab.isEmpty ? "" : "\nThese names and words may come up; this is how they are spelled (speech "
             + "recognition may have misheard them as something that sounds similar): \(vocab.joined(separator: ", ")).\n"
